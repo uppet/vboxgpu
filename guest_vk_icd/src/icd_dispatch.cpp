@@ -216,16 +216,23 @@ bool IcdState::connectToHost(const char* host, uint16_t port) {
 }
 
 void IcdState::flushBufferRange(uint64_t bufferId, VkDeviceSize offset, VkDeviceSize range) {
-    auto bit = bufferBindings.find(bufferId);
-    if (bit == bufferBindings.end()) {
+    // Snapshot the binding under the bufferBindingsMutex_ to avoid concurrent
+    // unordered_map rehash from another thread invalidating our iterator.
+    uint64_t memId = 0;
+    VkDeviceSize memBase = 0;
+    {
+        std::lock_guard<std::mutex> lock(bufferBindingsMutex_);
+        auto bit = bufferBindings.find(bufferId);
+        if (bit == bufferBindings.end()) {
 #ifdef VBOXGPU_VERBOSE
-        static int miss = 0;
-        if (miss++ < 10) icdDbg(("[ICD] flushBufRange MISS: buf=" + std::to_string(bufferId) + " NOT in bufferBindings").c_str());
+            static int miss = 0;
+            if (miss++ < 10) icdDbg(("[ICD] flushBufRange MISS: buf=" + std::to_string(bufferId) + " NOT in bufferBindings").c_str());
 #endif
-        return;
+            return;
+        }
+        memId = bit->second.memoryId;
+        memBase = bit->second.memoryOffset;
     }
-    uint64_t memId = bit->second.memoryId;
-    VkDeviceSize memBase = bit->second.memoryOffset;
 
     // Copy data under mappedMutex, then call encoder outside the lock.
     // This avoids ABBA deadlock: QueueSubmit holds encoder.mutex_ then
@@ -451,6 +458,11 @@ bool IcdState::sendBatchLocked(bool isPresent) {
         }
         double encUs = (double)(tEncodeEnd - tEncodeStart);
         double tcpUs = (double)(tTcpEnd - tTcpStart);
+        size_t bbSize = 0;
+        {
+            std::lock_guard<std::mutex> lock(bufferBindingsMutex_);
+            bbSize = bufferBindings.size();
+        }
         char diag[512];
         snprintf(diag, sizeof(diag),
             "[ICD-DIAG seq=%u] maps: mr=%zu ms=%zu shMB=%zu bdaR=%zu bdaC=%zu"
@@ -460,7 +472,7 @@ bool IcdState::sendBatchLocked(bool isPresent) {
             mappedCount, shadowCount, shadowTotal / (1024*1024),
             bdaRecorded_.size(), bdaCache.size(),
             imageFormats.size(), imageMemSizes.size(),
-            bufferSizes.size(), bufferBindings.size(),
+            bufferSizes.size(), bbSize,
             (unsigned long long)g_icd.lastFlushUs_.load(std::memory_order_relaxed),
             encUs, tcpUs,
             (unsigned long long)g_icd.lastRoundTripUs_.load(std::memory_order_relaxed),
@@ -1236,11 +1248,16 @@ static void VKAPI_CALL icd_vkGetDeviceQueue2(VkDevice, const VkDeviceQueueInfo2*
 static VkResult VKAPI_CALL icd_vkBindBufferMemory2(VkDevice, uint32_t bindInfoCount, const VkBindBufferMemoryInfo* pBindInfos) {
     ICD_TRACE("BindBufMem2");
     if (!pBindInfos) return VK_SUCCESS;
+    {
+        std::lock_guard<std::mutex> lock(g_icd.bufferBindingsMutex_);
+        for (uint32_t i = 0; i < bindInfoCount; i++) {
+            g_icd.bufferBindings[(uint64_t)pBindInfos[i].buffer] = {
+                (uint64_t)pBindInfos[i].memory,
+                pBindInfos[i].memoryOffset
+            };
+        }
+    }
     for (uint32_t i = 0; i < bindInfoCount; i++) {
-        g_icd.bufferBindings[(uint64_t)pBindInfos[i].buffer] = {
-            (uint64_t)pBindInfos[i].memory,
-            pBindInfos[i].memoryOffset
-        };
         g_icd.encoder.cmdBindBufferMemory(1, (uint64_t)pBindInfos[i].buffer,
             (uint64_t)pBindInfos[i].memory, pBindInfos[i].memoryOffset);
     }
@@ -2539,7 +2556,10 @@ static VkResult VKAPI_CALL icd_vkUnmapMemory2(VkDevice dev, const void* pMemoryU
 
 static VkResult VKAPI_CALL icd_vkBindBufferMemory(VkDevice, VkBuffer buf, VkDeviceMemory mem, VkDeviceSize offset) {
     uint64_t bufId = (uint64_t)buf;
-    g_icd.bufferBindings[bufId] = {(uint64_t)mem, offset};
+    {
+        std::lock_guard<std::mutex> lock(g_icd.bufferBindingsMutex_);
+        g_icd.bufferBindings[bufId] = {(uint64_t)mem, offset};
+    }
     g_icd.encoder.cmdBindBufferMemory(1, bufId, (uint64_t)mem, offset);
     // If buffer needs BDA, flush now so Host auto-generates BDA in the response.
     // GetBDA (called next by DXVK) will just wait for the cache to be populated.
@@ -2658,7 +2678,10 @@ static void VKAPI_CALL icd_vkDestroyBuffer(VkDevice, VkBuffer v, const VkAllocat
     uint64_t id = (uint64_t)v;
     g_icd.bdaCache.erase(id);
     g_icd.bdaNeedBuffers_.erase(id);
-    g_icd.bufferBindings.erase(id);
+    {
+        std::lock_guard<std::mutex> lock(g_icd.bufferBindingsMutex_);
+        g_icd.bufferBindings.erase(id);
+    }
     g_icd.bufferSizes.erase(id);
     { std::lock_guard<std::mutex> lk(g_icd.bdaMutex_); g_icd.bdaRecorded_.erase(id); }
     g_icd.encoder.cmdDestroyBuffer(1, id);
@@ -3017,14 +3040,22 @@ static std::vector<uint8_t> gatherCopySourceData(uint64_t bufId, uint32_t region
         static int miss1 = 0; if (miss1++ < 5) icdDbg("[ICD] gatherCopy FAIL: unknown format");
         return {};
     }
-    auto bit = g_icd.bufferBindings.find(bufId);
-    if (bit == g_icd.bufferBindings.end()) {
-        static int miss2 = 0; if (miss2++ < 5)
-            icdDbg(("[ICD] gatherCopy FAIL: buf " + std::to_string(bufId) + " no binding").c_str());
-        return {};
+    // Snapshot binding under bufferBindingsMutex_ — concurrent BindBufferMemory
+    // from another DXVK thread can rehash and invalidate iterators (crash dump
+    // 0509_073429 was here, reading 0xdddd...dddd dangling bucket).
+    uint64_t memId = 0;
+    VkDeviceSize memBase = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_icd.bufferBindingsMutex_);
+        auto bit = g_icd.bufferBindings.find(bufId);
+        if (bit == g_icd.bufferBindings.end()) {
+            static int miss2 = 0; if (miss2++ < 5)
+                icdDbg(("[ICD] gatherCopy FAIL: buf " + std::to_string(bufId) + " no binding").c_str());
+            return {};
+        }
+        memId = bit->second.memoryId;
+        memBase = bit->second.memoryOffset;
     }
-    uint64_t memId = bit->second.memoryId;
-    VkDeviceSize memBase = bit->second.memoryOffset;
     auto sit = g_icd.memoryShadows.find(memId);
     if (sit == g_icd.memoryShadows.end() || !sit->second.ptr) {
         static int miss3 = 0; if (miss3++ < 5)

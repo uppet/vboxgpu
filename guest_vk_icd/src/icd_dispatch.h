@@ -128,8 +128,13 @@ struct IcdState {
     std::unordered_map<uint64_t, VkDeviceSize> bufferSizes;
 
     // Buffer → memory binding: buffer_id → (memory_id, memory_offset)
+    // ALL access (insert/erase/find) MUST hold bufferBindingsMutex_. DXVK's
+    // cs / submit / frame / CreateBuffer threads call into ICD concurrently;
+    // unprotected concurrent insert + find caused C0000005 in std::_Hash::find
+    // when a rehash mid-find left dangling bucket pointers.
     struct BufferBinding { uint64_t memoryId; VkDeviceSize memoryOffset; };
     std::unordered_map<uint64_t, BufferBinding> bufferBindings;
+    std::mutex bufferBindingsMutex_;
 
     // BDA forwarding: cache of host-side buffer device addresses (protected by bdaMutex_)
     std::unordered_map<uint64_t, uint64_t> bdaCache;
