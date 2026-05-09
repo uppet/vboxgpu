@@ -3286,8 +3286,13 @@ void VnDecoder::handleBridgeAcquireNextImage(VnStreamReader& r) {
     if (it == swapchains_.end()) { error_ = true; return; }
 
     VkSemaphore sem = lookup(semaphores_, semId);
-    VkResult res = vkAcquireNextImageKHR(device_, it->second.swapchain, UINT64_MAX,
+    // Bounded timeout — see flushPendingPresents acquire comment.
+    VkResult res = vkAcquireNextImageKHR(device_, it->second.swapchain, 2'000'000'000ull,
                           sem, VK_NULL_HANDLE, &it->second.currentImageIndex);
+    if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR) {
+        fprintf(stderr, "[Decoder] handleBridgeAcquireNextImage: %d (sc=%p) — keeping currentImageIndex\n",
+                (int)res, (void*)it->second.swapchain);
+    }
     // Mark semaphore as pending-signal (presentation engine will signal it when image is available)
     if (semId != 0)
         semPendingSignal_.insert(semId);
@@ -3469,10 +3474,24 @@ void VnDecoder::flushPendingPresents() {
 
         // Acquire must stay synchronous: guest ICD uses imageIndex from the response
         // for AcquireNextImageKHR, so currentImageIndex must be updated before send.
-        vkAcquireNextImageKHR(device_, it->second.swapchain, UINT64_MAX,
+        // BOUNDED timeout: any infinite wait here freezes the decoder thread →
+        // TCP recv stops → guest TCP send fills → game hangs. Common trigger:
+        // rapid swapchain recreate where new swapchain isn't fully ready yet.
+        VkResult acqRes2 = vkAcquireNextImageKHR(device_, it->second.swapchain, 2'000'000'000ull,
                               VK_NULL_HANDLE, acquireFence_, &it->second.currentImageIndex);
-        vkWaitForFences(device_, 1, &acquireFence_, VK_TRUE, UINT64_MAX);
-        vkResetFences(device_, 1, &acquireFence_);
+        if (acqRes2 == VK_SUCCESS || acqRes2 == VK_SUBOPTIMAL_KHR) {
+            VkResult fr = vkWaitForFences(device_, 1, &acquireFence_, VK_TRUE, 2'000'000'000ull);
+            if (fr != VK_SUCCESS) {
+                fprintf(stderr, "[Decoder] flushPendingPresents: acquireFence wait %d (continuing)\n", (int)fr);
+            }
+            vkResetFences(device_, 1, &acquireFence_);
+        } else {
+            fprintf(stderr, "[Decoder] flushPendingPresents: acquireNextImage %d (sc=%p extent=%ux%u) — keeping currentImageIndex=%u\n",
+                    (int)acqRes2, (void*)it->second.swapchain,
+                    it->second.extent.width, it->second.extent.height,
+                    it->second.currentImageIndex);
+            // Don't wait the fence we never armed.
+        }
 
         // Method-A: defer only readback fence wait to after response send.
         rbReady_ = -1;
@@ -3489,7 +3508,15 @@ void VnDecoder::completeReadback() {
     int slot = deferredReadbackSlot_;
     deferredReadbackSlot_ = -1;
 
-    vkWaitForFences(device_, 1, &readbackFences_[slot], VK_TRUE, UINT64_MAX);
+    // Bounded — readback fence never signaling shouldn't lock decoder thread.
+    VkResult rbr = vkWaitForFences(device_, 1, &readbackFences_[slot], VK_TRUE, 2'000'000'000ull);
+    if (rbr != VK_SUCCESS) {
+        fprintf(stderr, "[Decoder] completeReadback: fence wait %d (slot=%d) — skipping this readback\n",
+                (int)rbr, slot);
+        readbackSubmitted_[slot] = false;
+        rbReady_ = -1;
+        return;
+    }
     readbackSubmitted_[slot] = false;
     rbReady_ = slot;
 #if VBOXGPU_TIMING
