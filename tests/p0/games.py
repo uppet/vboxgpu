@@ -74,7 +74,27 @@ def mouse_integration(vm, action, owner=None):
     return None
 
 
-def play(root, vm, game, validate=False, keep_mouse_integration=False, lab=False, console=False, tas=None):
+def overlay_target(vm):
+    # Only resolve the selected VM. Never take the target HWND from a guest.
+    script = r"""
+    $matchesVm = @(Get-Process -Name VirtualBoxVM -ErrorAction SilentlyContinue | Where-Object {
+        $_.MainWindowHandle -and $_.MainWindowTitle.StartsWith($env:VG_VM_NAME + ' [',
+            [StringComparison]::OrdinalIgnoreCase)
+    })
+    if ($matchesVm.Count -eq 1) { $matchesVm[0].MainWindowHandle.ToInt64() }
+    """
+    ps = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    try:
+        out = sp.check_output([ps, "-NoProfile", "-NonInteractive", "-Command", script],
+                              env=dict(os.environ, VG_VM_NAME=vm), timeout=10).strip()
+    except (OSError, sp.SubprocessError) as exc:
+        print("VM window lookup failed:", exc, file=sys.stderr)
+        return None
+    return out.decode("ascii") if out.isdigit() else None
+
+
+def play(root, vm, game, validate=False, keep_mouse_integration=False, lab=False, console=False,
+         tas=None, overlay=False):
     def vb(*args):
         return sp.check_output([VBOX, *args])
     users = vb("guestproperty", "get", vm, "/VirtualBox/GuestInfo/OS/LoggedInUsers")
@@ -119,6 +139,10 @@ def play(root, vm, game, validate=False, keep_mouse_integration=False, lab=False
     basic = os.getenv("VBOXGPU_WIN7_BASIC", "1") == "1"
     if basic:
         print("Win7 desktop composition will pause during play. Set VBOXGPU_WIN7_BASIC=0 to keep it.", flush=True)
+    target = overlay_target(vm) if overlay else None
+    if overlay and not target:
+        print("No unique VirtualBox window. Falling back to guest display.", flush=True)
+    cmd = cmd.replace("@OVERLAY@", "1" if target else "0")
     cmd = cmd.replace("@BASIC@", "1" if basic else "0")
     (pack / "play.cmd").write_text(cmd.replace("@TAG@", tag).replace("@GAME@", game),
                                   encoding="ascii", newline="\r\n")
@@ -127,6 +151,9 @@ def play(root, vm, game, validate=False, keep_mouse_integration=False, lab=False
     env.update(VBOXGPU_LOOPBACK_ONLY="1", VBOXGPU_BULK_DIR=str(out),
                VBOXGPU_LOW_LATENCY=os.getenv("VBOXGPU_LOW_LATENCY", "1"),
                VBOXGPU_PIPELINE_CACHE=str(root / (game + ".vkcache")))
+    if target:
+        env.update(VBOXGPU_OVERLAY_VM=target, VBOXGPU_LOW_LATENCY="1")
+        print("Overlay armed. Focus the VM at 100% scale. See host.log for presentation stats.", flush=True)
     if game == "heaven":
         env["VBOXGPU_LARGE_UPLOADS"] = "1"
     if not validate:
@@ -170,6 +197,16 @@ def play(root, vm, game, validate=False, keep_mouse_integration=False, lab=False
             finally:
                 close_host(host)
         require(host.returncode == 0 and int((out / "exit.txt").read_text()) == 0, "Game or host failed")
+        if target:
+            lines = (work / "host.log").read_text(errors="replace")
+            stats = re.findall(r"\[Overlay\] total=(\d+) presented=(\d+)", lines)
+            presented = sum(int(item[1]) for item in stats)
+            print("Host overlay presents:", presented, flush=True)
+            if not presented:
+                print("No host frames presented. This run used guest display.", flush=True)
+            (out / "overlay.json").write_text(json.dumps(dict(
+                frames=sum(int(item[0]) for item in stats), presented=presented,
+                note="GDI counts measure fallback and periodic guest refreshes only."), indent=2))
         measure(out)
         if tas is not None:
             sp.run([sys.executable, "-B", uklab.LAB / "fps.py", out], check=True)
@@ -196,12 +233,16 @@ if __name__ == "__main__":
     ap.add_argument("--vm", default="w7")
     ap.add_argument("--validate", action="store_true",
                     help="Request installed Vulkan validation layer on the Host (slower)")
+    ap.add_argument("--overlay", action="store_true",
+                    help="Experimental 1:1 host Vulkan overlay for a foreground VirtualBox GUI")
     ap.add_argument("--keep-mouse-integration", action="store_true",
                     help="Leave the VirtualBox GUI mouse mode unchanged for ULTRAKILL")
     ap.add_argument("--lab", action="store_true", help="Instrument a temporary ULTRAKILL Demo copy")
     ap.add_argument("--console", action="store_true", help="Open a separate Windows lab console")
     ap.add_argument("--tas", type=int, help="Start demo TAS with seed (0 uses native RNG)")
     a = ap.parse_args()
+    if a.overlay and (a.tas is not None or a.game == "build32"):
+        ap.error("--overlay is for interactive games only")
     if a.tas is not None:
         if not 0 <= a.tas <= 2147483647:
             ap.error("--tas seed must fit a nonnegative Int32")
@@ -211,4 +252,5 @@ if __name__ == "__main__":
     if a.game == "build32":
         build32(a.root.resolve())
     else:
-        play(a.root.resolve(), a.vm, a.game, a.validate, a.keep_mouse_integration, a.lab, a.console, a.tas)
+        play(a.root.resolve(), a.vm, a.game, a.validate, a.keep_mouse_integration,
+             a.lab, a.console, a.tas, a.overlay)

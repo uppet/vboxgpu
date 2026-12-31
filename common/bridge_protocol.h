@@ -8,6 +8,13 @@ constexpr uint32_t maxBatchBytes = 256u << 20;
 constexpr uint32_t hello = 0x32475056; // VPG2: standalone image queries
 constexpr uint32_t alloc = 0x31435056; // VPC1
 constexpr uint32_t queryImage = 0x32495156;
+// Optional tail of BRIDGE_QueuePresent. No platform handles cross the VM.
+// Zero dimensions request ordinary guest presentation.
+struct OverlayRect {
+    int32_t x, y;
+    uint32_t width, height, desktopWidth, desktopHeight;
+};
+static_assert(sizeof(OverlayRect) == 24);
 struct ImageQuery {
     uint32_t magic, serial;
     uint32_t type, format, width, height, depth, levels, layers, samples, tiling, usage, flags;

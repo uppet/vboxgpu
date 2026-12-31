@@ -1,4 +1,5 @@
 #include "client_session.h"
+#include "host_overlay.h"
 #include <lz4.h>
 #include <dwmapi.h>
 #pragma comment(lib, "dwmapi.lib")
@@ -46,7 +47,7 @@ void ClientSession::createSessionWindow() {
                             WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
                             rect.right - rect.left, rect.bottom - rect.top,
                             nullptr, nullptr, hInstance_, nullptr);
-    ShowWindow(hwnd_, SW_SHOW);
+    if (replay_ || !getenv("VBOXGPU_OVERLAY_VM")) ShowWindow(hwnd_, SW_SHOW);
     UpdateWindow(hwnd_);
     // Ensure not cloaked by default
     BOOL uncloak = FALSE;
@@ -165,6 +166,15 @@ void ClientSession::workerLoop() {
     decoder_.setHwnd(hwnd_);
     bool disableReadback = (getenv("VBOXGPU_NO_READBACK") != nullptr);
     decoder_.noReadback_ = disableReadback;
+    HostOverlay overlay(vk_);
+    const char* vm = getenv("VBOXGPU_OVERLAY_VM");
+    if (vm && !disableReadback && getenv("VBOXGPU_LOOPBACK_ONLY") &&
+        overlay.start(reinterpret_cast<HWND>(strtoull(vm, nullptr, 10)))) {
+        decoder_.overlayPresent = [&overlay](const bridge::OverlayRect& rect, VkImage src,
+                                             VkFormat fmt, VkExtent2D size) {
+            return overlay.present(rect, src, fmt, size);
+        };
+    }
 
     constexpr size_t BUF_SIZE = bridge::maxBatchBytes;
     std::vector<uint8_t> recvBuf(BUF_SIZE);
@@ -423,6 +433,8 @@ void ClientSession::workerLoop() {
     running_ = false;
     if (dumpFile_) { fclose(dumpFile_); dumpFile_ = nullptr; }
     if (dbgRecordFile_) { fclose(dbgRecordFile_); dbgRecordFile_ = nullptr; }
+    decoder_.overlayPresent = {};
+    overlay.stop();
     decoder_.cleanup();
     if (clientSock_ != INVALID_SOCKET) {
         closesocket(clientSock_);

@@ -348,7 +348,7 @@ int main(int argc, char* argv[]) {
                                 WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
                                 rect.right - rect.left, rect.bottom - rect.top,
                                 nullptr, nullptr, hInstance, nullptr);
-    ShowWindow(hwnd, SW_SHOW);
+    if (!getenv("VBOXGPU_OVERLAY_VM")) ShowWindow(hwnd, SW_SHOW);
 
     // --- Init Vulkan ---
     VulkanContext vk{};

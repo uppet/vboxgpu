@@ -55,6 +55,8 @@ public:
 
     // Set to true to skip GPU readback (saves ~5ms/frame, no frame return to guest)
     bool noReadback_ = false;
+    // Live server only. Replay and ordinary sessions keep the same readback path.
+    std::function<bool(const bridge::OverlayRect&, VkImage, VkFormat, VkExtent2D)> overlayPresent;
     bool lowLatency_ = false; // immutable once the live session starts
 
     // Execute all commands in the stream. Returns false on error.
@@ -198,7 +200,7 @@ private:
     void handleBridgeCreateSwapchain(VnStreamReader& r);
     void handleBridgeDestroySwapchain(VnStreamReader& r);
     void handleBridgeAcquireNextImage(VnStreamReader& r);
-    void handleBridgeQueuePresent(VnStreamReader& r);
+    void handleBridgeQueuePresent(VnStreamReader& r, uint32_t cmdSize);
     void handleGetBufferDeviceAddress(VnStreamReader& r);
     void handleBridgeRecordBDA(VnStreamReader& r);
     void handleBridgeResetDescriptorPool(VnStreamReader& r);
@@ -274,6 +276,7 @@ private:
         uint64_t queueId;
         uint64_t scId;
         uint64_t waitSemId;
+        bridge::OverlayRect overlay{};
     };
     std::vector<PendingPresent> pendingPresents_;
     void flushPendingPresents();

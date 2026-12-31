@@ -5,6 +5,7 @@
 // Handles are represented as uint64_t IDs assigned by the caller.
 
 #include "vn_command.h"
+#include "../bridge_protocol.h"
 #include "vn_stream.h"
 #include "vn_gen_encode.h"
 #include <mutex>
@@ -1127,12 +1128,13 @@ public:
     }
 
     void cmdBridgeQueuePresent(uint64_t queueId, uint64_t swapchainId,
-                               uint64_t waitSemaphoreId) {
+                               uint64_t waitSemaphoreId, const bridge::OverlayRect* overlay = nullptr) {
         ENC_GUARD;
         auto off = w_.beginCommand(VN_CMD_BRIDGE_QueuePresent);
         w_.writeU64(queueId);
         w_.writeU64(swapchainId);
         w_.writeU64(waitSemaphoreId);
+        if (overlay) w_.writeBytes(overlay, sizeof(*overlay));
         w_.endCommand(off);
     }
 

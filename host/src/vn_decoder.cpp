@@ -407,7 +407,7 @@ void VnDecoder::dispatch(uint32_t cmdType, VnStreamReader& reader, uint32_t cmdS
     case VN_CMD_BRIDGE_CreateSwapchain:   handleBridgeCreateSwapchain(reader); break;
     case VN_CMD_BRIDGE_DestroySwapchain:  handleBridgeDestroySwapchain(reader); break;
     case VN_CMD_BRIDGE_AcquireNextImage:  handleBridgeAcquireNextImage(reader); break;
-    case VN_CMD_BRIDGE_QueuePresent:      handleBridgeQueuePresent(reader); break;
+    case VN_CMD_BRIDGE_QueuePresent:      handleBridgeQueuePresent(reader, cmdSize); break;
     case VN_CMD_BRIDGE_GetBufferDeviceAddress: handleGetBufferDeviceAddress(reader); break;
     case VN_CMD_BRIDGE_RecordBDA:           handleBridgeRecordBDA(reader); break;
     case VN_CMD_BRIDGE_ResetDescriptorPool: handleBridgeResetDescriptorPool(reader); break;
@@ -3636,14 +3636,17 @@ void VnDecoder::handleBridgeAcquireNextImage(VnStreamReader& r) {
         semPendingSignal_.insert(semId);
 }
 
-void VnDecoder::handleBridgeQueuePresent(VnStreamReader& r) {
+void VnDecoder::handleBridgeQueuePresent(VnStreamReader& r, uint32_t cmdSize) {
     uint64_t queueId = r.readU64();
     uint64_t scId = r.readU64();
     uint64_t waitSemId = r.readU64();
 
     // Defer present to end of batch — the corresponding QueueSubmit may come later
     // in the stream due to multi-threaded encoding in the ICD.
-    pendingPresents_.push_back({queueId, scId, waitSemId});
+    PendingPresent pp{queueId, scId, waitSemId};
+    if (cmdSize == 32 + sizeof(pp.overlay) && r.remaining() >= sizeof(pp.overlay))
+        r.readBytes(&pp.overlay, sizeof(pp.overlay));
+    pendingPresents_.push_back(pp);
 }
 
 void VnDecoder::handleGetBufferDeviceAddress(VnStreamReader& r) {
@@ -3740,12 +3743,15 @@ void VnDecoder::flushPendingPresents() {
 
         // Submit async readback to current slot (non-blocking).
         // GPU copies RT image → readback_[curSlot] staging buffer.
-        if (!noReadback_) {
+        const auto& sc = it->second;
+        const bool direct = overlayPresent && presentIdx < sc.images.size() &&
+            overlayPresent(pp.overlay, sc.images[presentIdx], sc.format, sc.extent);
+        if (!noReadback_ && !direct) {
             readbackSubmitted_[curSlot] = readbackFrameAsync(presentIdx, it->second, curSlot);
         }
 
-        // (Scheme X) vkQueuePresentKHR removed — offscreen RT pool, frame
-        // delivery is via readback path above. vkAcquireNextImageKHR
+        // Offscreen source images remain independent of the presentation backend.
+        // vkAcquireNextImageKHR
         // replaced with a simple ring rotation: next frame uses
         // (presentIdx + 1) % imageCount.
 

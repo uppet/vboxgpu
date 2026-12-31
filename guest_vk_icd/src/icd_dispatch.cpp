@@ -2462,14 +2462,51 @@ static VkResult VKAPI_CALL icd_vkAcquireNextImageKHR(
     return VK_SUCCESS;
 }
 
+// Only direct-present a fully visible foreground client. Never paint over
+// another guest window, an open menu, or the non-client frame.
+static bridge::OverlayRect guestClientRect(HWND client) {
+    if (!client || GetSystemMetrics(SM_CMONITORS) != 1) return {};
+    HWND root = GetAncestor(client, GA_ROOT);
+    if (!root || GetForegroundWindow() != root || !IsWindowVisible(client) || IsIconic(root))
+        return {};
+    GUITHREADINFO gui{sizeof(gui)};
+    if (!GetGUIThreadInfo(0, &gui) ||
+        (gui.flags & (GUI_INMENUMODE | GUI_INMOVESIZE | GUI_POPUPMENUMODE)))
+        return {};
+    RECT r{};
+    POINT p{};
+    if (!GetClientRect(client, &r) || !ClientToScreen(client, &p)) return {};
+    OffsetRect(&r, p.x, p.y);
+    const int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN);
+    if (r.left < 0 || r.top < 0 || r.right > w || r.bottom > h || IsRectEmpty(&r))
+        return {};
+    HWND above = GetTopWindow(nullptr);
+    for (int i = 0; above && above != root && i < 256; ++i) {
+        RECT box{}, overlap{};
+        if (IsWindowVisible(above) && !IsIconic(above) &&
+            (!GetWindowRect(above, &box) || IntersectRect(&overlap, &r, &box)))
+            return {};
+        above = GetWindow(above, GW_HWNDNEXT);
+    }
+    if (above != root) return {};
+    return {r.left, r.top, uint32_t(r.right-r.left), uint32_t(r.bottom-r.top),
+            uint32_t(w), uint32_t(h)};
+}
+
 static VkResult VKAPI_CALL icd_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR* pInfo)
 {
     ICD_TRACE("Present");
     g_icd.wdCounters_[IcdState::WD_QUEUE_PRESENT].fetch_add(1, std::memory_order_relaxed);
     if (g_icd.deviceLost_.load(std::memory_order_acquire)) return VK_ERROR_DEVICE_LOST;
+    static const bool overlay = [] {
+        const char* mode = getenv("VBOXGPU_OVERLAY");
+        return mode && !strcmp(mode, "1");
+    }();
+    bridge::OverlayRect rect{};
+    if (overlay) rect = guestClientRect(g_icd.presentHwnd);
     g_icd.encoder.cmdBridgeQueuePresent(2, // H_QUEUE
         ndToId((uint64_t)pInfo->pSwapchains[0]),
-        pInfo->waitSemaphoreCount > 0 ? ndToId((uint64_t)pInfo->pWaitSemaphores[0]) : 0);
+        pInfo->waitSemaphoreCount > 0 ? ndToId((uint64_t)pInfo->pWaitSemaphores[0]) : 0, overlay ? &rect : nullptr);
 
     // Walk pNext for VkSwapchainPresentFenceInfoEXT (sType=1000275001) —
     // DXVK presenter attaches fences that must be signaled after present completes.

@@ -42,6 +42,7 @@ set "VBOX_GPU_HOST=10.0.2.2"
 set "VBOX_GPU_PORT=19837"
 set "DXVK_FRAME_RATE=60"
 set "VBOXGPU_WIN7_BASIC=@BASIC@"
+set "VBOXGPU_OVERLAY=@OVERLAY@"
 > "%out%\ready" echo %CD%
 if "@GAME@"=="heaven" (
  Heaven.exe -data_path ../ -engine_config ../data/heaven_4.0.cfg -system_script heaven/unigine.cpp -sound_app openal -video_app direct3d11 -video_mode -1 -video_width 1280 -video_height 720 -video_fullscreen 0 -extern_define RELEASE
