@@ -76,7 +76,7 @@ def measure(window, mouse, count, rect, overlay):
                 time.sleep(.001)
             time.sleep(max(0, start + .42 + (i % 5) * .013 - clock()))
         return dict(roi=rect, overlay=overlay, attempts=count, detected=len(delays),
-                    median_ms=quant(delays), p95_ms=quant(delays, .95),
+                    median_ms=quant(delays, .5), p95_ms=quant(delays, .95),
                     max_noise=max(noise), ms=[round(x, 2) for x in delays])
     finally:
         dst.SelectObject(original)
