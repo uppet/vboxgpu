@@ -1,0 +1,32 @@
+# Enter the pickup trigger and let the game spawn its first wave.
+stop
+scene 0-1
+wait 3800
+until floor 15000
+wait 400
+warp 40 13 390
+wait 300
+down W
+wait 515
+release
+look 0 -2
+until revolver 6000
+wait 1300
+shot pickup
+wait 1800
+down Mouse1
+until enemies 8000
+wait 450
+up Mouse1
+wait 220
+down Mouse0 F
+wait 220
+up F
+wait 950
+release
+shot volley
+until kill 3000
+pause
+actors
+ui
+status

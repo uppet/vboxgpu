@@ -1,0 +1,19 @@
+# Demo 1.05. Decline recalibration and wait for the real player to land.
+stop
+scene tutorial
+wait 12000
+down N
+wait 175
+up N
+wait 12000
+until floor 45000
+wait 550
+down W
+wait 470
+release
+until punch 4000
+wait 550
+ui
+shot punch
+pause
+status
