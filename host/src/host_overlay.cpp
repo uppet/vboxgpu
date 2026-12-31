@@ -1,5 +1,7 @@
 #include "host_overlay.h"
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <algorithm>
 #include <future>
 
@@ -300,8 +302,27 @@ bool HostOverlay::resize(VkExtent2D size) {
     info.preTransform = caps.currentTransform;
     info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    // Keep vsync as the default. For interactive tests allow an explicit
+    // unsynced mode on drivers which support it, with a safe FIFO fallback.
+    const char* unsynced = getenv("VBOXGPU_OVERLAY_IMMEDIATE");
+    if (unsynced && !strcmp(unsynced, "1")) {
+        uint32_t count = 0;
+        if (vkGetPhysicalDeviceSurfacePresentModesKHR(gpu, surface_, &count, nullptr) == VK_SUCCESS && count) {
+            std::vector<VkPresentModeKHR> modes(count);
+            if (vkGetPhysicalDeviceSurfacePresentModesKHR(gpu, surface_, &count, modes.data()) == VK_SUCCESS) {
+                for (uint32_t i = 0; i < count; ++i)
+                    if (modes[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) info.presentMode = modes[i];
+            }
+        }
+    }
     info.clipped = VK_TRUE;
-    if (vkCreateSwapchainKHR(vk_.device, &info, nullptr, &chain_) != VK_SUCCESS) return false;
+    VkSwapchainKHR created = VK_NULL_HANDLE;
+    if (vkCreateSwapchainKHR(vk_.device, &info, nullptr, &created) != VK_SUCCESS) {
+        if (info.presentMode == VK_PRESENT_MODE_FIFO_KHR) return false;
+        info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+        if (vkCreateSwapchainKHR(vk_.device, &info, nullptr, &created) != VK_SUCCESS) return false;
+    }
+    chain_ = created;
     if (vkGetSwapchainImagesKHR(vk_.device, chain_, &n, nullptr) != VK_SUCCESS || !n)
         return false;
     images_.resize(n);
@@ -312,7 +333,8 @@ bool HostOverlay::resize(VkExtent2D size) {
     for (auto& s : finished_)
         if (vkCreateSemaphore(vk_.device, &sem, nullptr, &s) != VK_SUCCESS) return false;
     extent_ = size;
-    fprintf(stderr, "[Overlay] swapchain %ux%u images=%u\n", size.width, size.height, n);
+    fprintf(stderr, "[Overlay] swapchain %ux%u images=%u mode=%s\n", size.width, size.height,
+            n, info.presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR ? "IMMEDIATE" : "FIFO");
     return true;
 }
 

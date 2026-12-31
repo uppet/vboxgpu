@@ -153,6 +153,8 @@ def play(root, vm, game, validate=False, keep_mouse_integration=False, lab=False
                VBOXGPU_PIPELINE_CACHE=str(root / (game + ".vkcache")))
     if target:
         env.update(VBOXGPU_OVERLAY_VM=target, VBOXGPU_LOW_LATENCY="1")
+        if os.getenv("VBOXGPU_OVERLAY_IMMEDIATE") == "1":
+            env["VBOXGPU_OVERLAY_IMMEDIATE"] = "1"
         print("Overlay armed. Focus the VM at 100% scale. See host.log for presentation stats.", flush=True)
     if game == "heaven":
         env["VBOXGPU_LARGE_UPLOADS"] = "1"
