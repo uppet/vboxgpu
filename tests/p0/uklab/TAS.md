@@ -40,3 +40,25 @@ C:\Python313\python.exe -Bu tests\p0\games.py ultrakill --tas 47 --console --roo
 退出后在本轮目录检查 `out/lab/events.log`、`out/lab/rank-*.png`、`out/blits.json` 和 `out/tas-fps.json`。后者需要新版 ICD，统计来宾 GDI 成功绘制次数，不能推断物理显示器最终显示了几次。按 Win7 QPC 对齐活动段，从第一条活动状态开始分成完整秒。段尾不足一秒单独计入 spans。载入、结算、死亡重载和调试停顿可跨越采样边界，判读异常时要回查事件和原始帧间隔。手动段也可能包括调试操作。无数据的间隔不能视为通过。每个 span 有两帧以上时，`p99_ms` 和 `worst_gap_ms` 是相邻成功绘制间隔的第 99 百分位和最大值，`over_50_ms` 统计超过 50 毫秒的次数。`gap_end_qpc` 标记最长间隔结束时刻，`next_blit_us` 是恢复时那次 GDI 绘制的耗时。它不包括主机渲染和回传。
 
 普通试玩关闭 Host 的逐批计时输出。运行 `games.py` 时加 `--validate` 可保留该输出。自动化回归仍使用完整日志。运行 `python -B tests/p0/uklab/test_tas.py` 检查路点语法和客机时间对齐。按同目录 README 的方式重跑 DX11 回归。使用 `run font` 测试新手提示时请用单独启动的 Lab 默认画面，`check.py` 的像素基线针对原版像素化 HUD。
+
+## 在宿主机录制回传画面
+
+[社区演示记录](DEMO.md) 对应一次普通难度六关实测。这里的 capture.py 是将录制时使用的脚本整理成的命令行版本。它只读取本机可信测试目录中 1280×720 的回传帧，需要启用批量传输和 VBOXGPU_TIMING。仅录画面。采样可能错过被复用的缓冲区，停顿时保持上一帧。不要拿录制帧数做游戏性能基准。
+
+在 Windows x64 的 VS 开发终端准备 64 位 Python 3.10+、pywin32 和带 libx264 的 FFmpeg。从仓库根目录运行，以下示例假设已有 P0 构建目录，FFmpeg 已加入 PATH。将 VG 和 MOVIE 改为本地路径，输出目录放在构建目录之外。
+
+```bat
+set "VG=S:\bld\vboxgpu_p0_20261231\games-final"
+set "MOVIE=S:\bld\vboxgpu_p0_20261231\movie"
+if not exist "%MOVIE%" mkdir "%MOVIE%"
+cl /nologo /O2 /LD /DLZ4_DLL_EXPORT /Fo"%MOVIE%\lz4rec.obj" /Fe"%MOVIE%\lz4rec.dll" common\third_party\lz4\lz4.c
+python -B tests\p0\uklab\capture.py --root "%VG%" --lz4 "%MOVIE%\lz4rec.dll" "%MOVIE%\tour01.mkv"
+```
+
+录制器等待 90 秒。在另一个终端中设置相同的 VG，按本文开头的命令启动游戏并加上 `--tas 47`。到达致谢页后录制器等待约 14 秒退出。游戏提前退出也会停止录制。输出的同名 CSV 依次记录宿主机发送时间（微秒）、源帧号、视频帧号、写日志时的 Unix 时间。每次录制请用新文件名。
+
+```bat
+ffmpeg -n -i "%MOVIE%\tour01.mkv" -map 0:v:0 -c:v copy -an -movflags +faststart "%MOVIE%\tour01.mp4"
+```
+
+上面的命令保留启动黑屏。社区版本从第 6 秒的关键帧开始封装，用该轮的关卡加载事件和回传时间生成章节。其他轮次的时间点会随运行条件变化。

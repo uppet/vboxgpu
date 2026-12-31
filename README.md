@@ -13,21 +13,27 @@ Guest (VM)                               Host (物理机)
 │  (DX11 → Vulkan)     │ ─────────────→ │  Host Vulkan GPU     │
 │   ↓                  │  Venus 命令流  │   ↓                  │
 │ ICD Proxy            │ ←───────────── │  LZ4 压缩帧回传      │
-│ (vbox_vulkan.dll)    │  压缩帧数据    │  Host 窗口显示       │
+│ (vbox_vulkan.dll)    │  压缩帧数据    │  回传至 Guest 显示   │
 └──────────────────────┘                └──────────────────────┘
 ```
 
 Guest 侧的 DXVK 将 DX11 调用翻译为 Vulkan，经我们的 ICD 代理拦截后序列化为 Venus 命令流，通过 TCP 传输到 Host，Host 解码后调用真实 Vulkan GPU 渲染，渲染结果 LZ4 压缩后回传 Guest 显示。
 
-## 当前状态 (M1.6 — 2026-04)
+## 最近一次 Win7 实测
 
-**阶段一已基本完成** — 真实 Unity 游戏 (SortTheCourt) 通过完整链路以 **60 FPS** 可玩运行。
+ULTRAKILL Demo 1.05 在 Windows 7 SP1 虚拟机里跑完了普通难度的六关，从 0-1 一直到致谢画面。宿主机使用 Radeon RX 9070 XT。TAS 在本次运行中没有人工接管，保留了检查点恢复和一次同关重载。
+
+这次以 1280×720 运行，关闭像素化、简化部分特效。按来宾成功绘制的完整活动秒统计，平均 41.97 FPS，744 秒中有 24 秒低于 30 FPS。录制工具在来宾最终显示之前采样，文件的 60 FPS 时间轴不能用来推算游戏帧率。
+
+[录像说明和章节](tests/p0/uklab/DEMO.md) · [Win7 构建和回归](tests/p0/README.md) · [TAS 脚本及录制](tests/p0/uklab/TAS.md)
+
+当前测试包使用配套的 VPG2 Host 和 ICD。控制消息经 TCP 传送，在可信的本地虚拟机中可用临时共享目录传输大块数据。请同时更新两端。
 
 ### 已验证游戏
 | 游戏 | 引擎 | 架构 | 状态 |
 |------|------|------|------|
 | SortTheCourt | Unity 5.3 | 32-bit | ✓ 60 FPS 可玩 |
-| UltraKill (demo) | Unity | 64-bit | ⚠️ Loading ~60 FPS，游玩 ~20 FPS，有零星渲染错误 |
+| ULTRAKILL Demo 1.05 | Unity | 64-bit | Win7 720p 普通难度六关通过，仍有掉帧，画面兼容性待继续验证 |
 
 ### 已完成功能
 
@@ -90,7 +96,8 @@ tests/
   dx11_depth_test/       深度测试
   dx11_multi_blend/      多物体 + alpha blend
   SortTheCourt/          Unity 5.3 游戏测试
-  UltraKill/             Unity 游戏测试
+  UltraKill/             本地游戏副本，需自行准备
+  p0/                    Win7 回归、应用启动、TAS 和回传帧录制
 ```
 
 ## 构建
