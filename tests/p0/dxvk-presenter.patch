@@ -1,0 +1,142 @@
+diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
+index cbcc3c6..9d553ae 100644
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -79,10 +79,13 @@ namespace dxvk {
+     if (this_thread::isInModuleDetachment())
+       return;
+ 
++    Logger::info(str::format("[vboxgpu] D3D11SwapChain::~D3D11SwapChain ENTER ",
++      m_desc.Width, "x", m_desc.Height));
+     m_presenter->destroyResources();
+-    
++
+     DestroyFrameLatencyEvent();
+     DestroyLatencyTracker();
++    Logger::info("[vboxgpu] D3D11SwapChain::~D3D11SwapChain EXIT");
+   }
+ 
+ 
+@@ -175,6 +178,10 @@ namespace dxvk {
+     const DXGI_SWAP_CHAIN_DESC1*    pDesc,
+     const UINT*                     pNodeMasks,
+           IUnknown* const*          ppPresentQueues) {
++    Logger::info(str::format("[vboxgpu] D3D11SwapChain::ChangeProperties ENTER ",
++      m_desc.Width, "x", m_desc.Height, " fmt=", uint32_t(m_desc.Format),
++      " -> ", pDesc->Width, "x", pDesc->Height, " fmt=", uint32_t(pDesc->Format)));
++
+     if (m_desc.Format != pDesc->Format)
+       m_presenter->setSurfaceFormat(GetSurfaceFormat(pDesc->Format));
+ 
+@@ -183,6 +190,7 @@ namespace dxvk {
+ 
+     m_desc = *pDesc;
+     CreateBackBuffers();
++    Logger::info("[vboxgpu] D3D11SwapChain::ChangeProperties EXIT");
+     return S_OK;
+   }
+ 
+diff --git a/src/dxgi/dxgi_swapchain.cpp b/src/dxgi/dxgi_swapchain.cpp
+index 0aa3fc7..34f452b 100644
+--- a/src/dxgi/dxgi_swapchain.cpp
++++ b/src/dxgi/dxgi_swapchain.cpp
+@@ -422,6 +422,9 @@ namespace dxvk {
+           UINT                      SwapChainFlags,
+     const UINT*                     pCreationNodeMask,
+           IUnknown* const*          ppPresentQueue) {
++    Logger::info(str::format("[vboxgpu] DxgiSwapChain::ResizeBuffers1 ENTER ",
++      m_desc.Width, "x", m_desc.Height, " -> ", Width, "x", Height,
++      " fmt=", uint32_t(Format), " bufCount=", BufferCount, " flags=", SwapChainFlags));
+     if (m_window && !wsi::isWindow(m_window))
+       return DXGI_ERROR_INVALID_CALL;
+ 
+@@ -448,10 +451,13 @@ namespace dxvk {
+     
+     HRESULT hr = m_presenter->ChangeProperties(&m_desc, pCreationNodeMask, ppPresentQueue);
+ 
+-    if (FAILED(hr))
++    if (FAILED(hr)) {
++      Logger::warn(str::format("[vboxgpu] DxgiSwapChain::ResizeBuffers1 ChangeProperties failed hr=0x", std::hex, uint32_t(hr)));
+       return hr;
++    }
+ 
+     UpdateColorSpace(m_desc.Format, m_colorSpace);
++    Logger::info("[vboxgpu] DxgiSwapChain::ResizeBuffers1 EXIT OK");
+     return hr;
+   }
+ 
+diff --git a/src/dxvk/dxvk_presenter.cpp b/src/dxvk/dxvk_presenter.cpp
+index f0d2651..fb75e5d 100644
+--- a/src/dxvk/dxvk_presenter.cpp
++++ b/src/dxvk/dxvk_presenter.cpp
+@@ -84,10 +84,16 @@ namespace dxvk {
+     // Don't acquire more than one image at a time
+     VkResult status = VK_SUCCESS;
+ 
+-    m_surfaceCond.wait(lock, [this, &status] {
++    // vboxgpu: bounded wait; if cv stuck, the timeout breaks acquire chain and
++    // returns OUT_OF_DATE so caller recreates the swapchain instead of hanging.
++    bool ok = m_surfaceCond.wait_for(lock, std::chrono::seconds(2), [this, &status] {
+       status = m_device->getDeviceStatus();
+       return !m_presentPending || status < 0;
+     });
++    if (!ok) {
++      Logger::warn("[vboxgpu] Presenter::acquireNextImage: TIMEOUT waiting for m_presentPending; treating as out-of-date");
++      return VK_ERROR_OUT_OF_DATE_KHR;
++    }
+ 
+     if (status < 0)
+       return status;
+@@ -334,15 +340,26 @@ namespace dxvk {
+ 
+ 
+   void Presenter::destroyResources() {
++    Logger::info("[vboxgpu] Presenter::destroyResources ENTER");
+     std::unique_lock lock(m_surfaceMutex);
+ 
+-    m_surfaceCond.wait(lock, [this] {
++    // vboxgpu: bounded wait + forced clear to avoid hang when present chunk
++    // was queued on cs thread but cs is blocked elsewhere (e.g. encoder lock
++    // contention during resolution switch). Original DXVK uses unbounded wait.
++    bool ok = m_surfaceCond.wait_for(lock, std::chrono::seconds(2), [this] {
+       VkResult status = m_device->getDeviceStatus();
+       return !m_presentPending || status < 0;
+     });
++    if (!ok) {
++      Logger::warn("[vboxgpu] Presenter::destroyResources: TIMEOUT waiting for m_presentPending; forcing teardown");
++      m_presentPending = false;
++    } else {
++      Logger::info("[vboxgpu] Presenter::destroyResources: wait OK");
++    }
+ 
+     destroySwapchain();
+     destroySurface();
++    Logger::info("[vboxgpu] Presenter::destroyResources EXIT");
+   }
+ 
+ 
+@@ -1196,6 +1213,7 @@ namespace dxvk {
+ 
+ 
+   void Presenter::destroySwapchain() {
++    Logger::info("[vboxgpu] Presenter::destroySwapchain ENTER");
+     // Without present fence support, waiting for the queue or device to go idle
+     // is the only way to properly synchronize swapchain teardown. Care must be
+     // taken not to call this method while the submission queue is locked.
+@@ -1206,9 +1224,15 @@ namespace dxvk {
+     // the swapchain before destroying it.
+     std::unique_lock lock(m_frameMutex);
+ 
+-    m_frameDrain.wait(lock, [this] {
++    // vboxgpu: bounded drain — frame thread may never consume queued entries
++    // if vkWaitForPresentKHR is stubbed by our ICD.
++    bool drained = m_frameDrain.wait_for(lock, std::chrono::seconds(2), [this] {
+       return m_frameQueue.empty();
+     });
++    if (!drained) {
++      Logger::warn(str::format("[vboxgpu] Presenter::destroySwapchain: TIMEOUT draining frame queue size=", m_frameQueue.size(), "; clearing"));
++      while (!m_frameQueue.empty()) m_frameQueue.pop();
++    }
+ 
+     for (auto& sem : m_semaphores)
+       waitForSwapchainFence(sem);

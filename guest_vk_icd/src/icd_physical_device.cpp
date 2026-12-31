@@ -1,23 +1,15 @@
-// Hardcoded physical device properties.
-// DXVK queries these during init to decide feature levels and code paths.
-// For MVP we hardcode values matching a typical discrete GPU.
-// Later these will be queried from Host's real GPU.
-
+// Bridge defaults. The adapter identity comes from the live Host handshake.
 #include "icd_dispatch.h"
 #include <cstring>
 
 void IcdState::initDefaults() {
+    // A failed bridge handshake can be retried by the same loader.
+    queueFamilies.clear();
+    deviceExtensions.clear();
+    surfaceFormats.clear();
     // --- Physical device properties ---
     memset(&physDeviceProps, 0, sizeof(physDeviceProps));
     physDeviceProps.apiVersion = VK_API_VERSION_1_3;
-    // NVIDIA driver version encoding: (major << 22) | (minor << 14)
-    // Match host GPU: NVIDIA 581.15 (RTX 3060)
-    physDeviceProps.driverVersion = (581u << 22) | (15u << 14);
-    physDeviceProps.vendorID = 0x10DE; // NVIDIA
-    physDeviceProps.deviceID = 0x2504; // RTX 3060 (match actual host GPU)
-    physDeviceProps.deviceType = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
-    strncpy(physDeviceProps.deviceName, "VBox GPU Bridge (Remote)", VK_MAX_PHYSICAL_DEVICE_NAME_SIZE);
-
     auto& limits = physDeviceProps.limits;
     limits.maxImageDimension1D = 16384;
     limits.maxImageDimension2D = 16384;
@@ -191,14 +183,11 @@ void IcdState::initDefaults() {
         "VK_EXT_hdr_metadata",
         "VK_EXT_full_screen_exclusive",
         // "VK_EXT_descriptor_buffer", // disabled — forces DXVK to use push descriptors instead
-        "VK_AMD_shader_fragment_mask",
         "VK_KHR_shader_float_controls2",
         "VK_KHR_shader_subgroup_uniform_control_flow",
         "VK_EXT_graphics_pipeline_library", "VK_KHR_pipeline_library",
         // "VK_EXT_shader_module_identifier",  // disabled: DXVK sends empty SPIR-V, host can't compile shaders
-        // NV
-        "VK_NV_descriptor_pool_overallocation", "VK_NV_low_latency2",
-        "VK_NV_raw_access_chains", "VK_NVX_binary_import", "VK_NVX_image_view_handle",
+        // Vendor-specific NVIDIA entry points are placeholders, not remote capabilities.
     };
     for (const char* name : extNames)
         addExt(name);

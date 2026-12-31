@@ -52,7 +52,9 @@ public:
 #ifdef VK_VERSION_1_0 // Requires VkDescriptorSetLayoutBinding
     void cmdCreateDescriptorSetLayout(uint64_t deviceId, uint64_t layoutId,
                                        uint32_t bindingCount,
-                                       const VkDescriptorSetLayoutBinding* pBindings) {
+                                       const VkDescriptorSetLayoutBinding* pBindings,
+                                       uint32_t flags = 0,
+                                       const VkDescriptorBindingFlags* bindingFlags = nullptr) {
         ENC_GUARD;
         auto off = w_.beginCommand(VN_CMD_vkCreateDescriptorSetLayout);
         w_.writeU64(deviceId);
@@ -70,6 +72,9 @@ public:
             for (uint32_t s = 0; s < immCount; s++)
                 w_.writeU64((uint64_t)pBindings[i].pImmutableSamplers[s]);
         }
+        w_.writeU32(flags);
+        for (uint32_t i = 0; i < bindingCount; ++i)
+            w_.writeU32(bindingFlags ? bindingFlags[i] : 0);
         w_.endCommand(off);
     }
 
@@ -105,6 +110,10 @@ public:
         uint32_t srcColorBlendFactor, dstColorBlendFactor, colorBlendOp;
         uint32_t srcAlphaBlendFactor, dstAlphaBlendFactor, alphaBlendOp;
         uint32_t colorWriteMask;
+    };
+    struct ColorTarget {
+        uint32_t format;
+        BlendAttachment blend;
     };
     struct StencilOpState {
         uint32_t failOp;
@@ -164,7 +173,11 @@ public:
                                    uint32_t depthAttachmentFormat = 0,
                                    const BlendAttachment* blendAtt = nullptr,
                                    const PipelineState* pipelineState = nullptr,
-                                   const ExtraStages* extraStages = nullptr) {
+                                   const ExtraStages* extraStages = nullptr,
+                                   uint32_t colorCount = UINT32_MAX,
+                                   const ColorTarget* colors = nullptr,
+                                   uint32_t stencilFormat = 0,
+                                   const VnStreamWriter* constants = nullptr) {
         ENC_GUARD;
         auto off = w_.beginCommand(VN_CMD_vkCreateGraphicsPipelines);
         w_.writeU64(deviceId);
@@ -248,6 +261,25 @@ public:
             w_.writeU64(extraStages->tesModuleId);
             w_.writeU64(extraStages->gsModuleId);
             w_.writeU32(extraStages->patchControlPoints);
+        }
+        // VPG2 dynamic rendering. Zero is a depth-only pass, not the back buffer.
+        if (colorCount != UINT32_MAX) {
+            w_.writeU32(colorCount);
+            w_.writeU32(stencilFormat);
+            for (uint32_t i = 0; i < colorCount; ++i) {
+                const auto& a = colors[i].blend;
+                w_.writeU32(colors[i].format);
+                w_.writeU32(a.blendEnable);
+                w_.writeU32(a.srcColorBlendFactor);
+                w_.writeU32(a.dstColorBlendFactor);
+                w_.writeU32(a.colorBlendOp);
+                w_.writeU32(a.srcAlphaBlendFactor);
+                w_.writeU32(a.dstAlphaBlendFactor);
+                w_.writeU32(a.alphaBlendOp);
+                w_.writeU32(a.colorWriteMask);
+            }
+            if (constants && constants->size())
+                w_.writeBytes(constants->data(), constants->size());
         }
         w_.endCommand(off);
     }
@@ -468,7 +500,9 @@ public:
                             const uint64_t* images, const uint32_t* oldLayouts, const uint32_t* newLayouts,
                             const uint32_t* srcAccess, const uint32_t* dstAccess,
                             const uint32_t* baseMipLevels = nullptr,
-                            const uint32_t* levelCounts = nullptr) {
+                            const uint32_t* levelCounts = nullptr,
+                            bool hasMemory = false, uint32_t memorySrc = 0, uint32_t memoryDst = 0,
+                            uint32_t dependencyFlags = 0) {
         ENC_GUARD;
         auto off = w_.beginCommand(VN_CMD_vkCmdPipelineBarrier2);
         w_.writeU64(cbId);
@@ -480,6 +514,13 @@ public:
             w_.writeU32(srcAccess[i]); w_.writeU32(dstAccess[i]);
             w_.writeU32(baseMipLevels ? baseMipLevels[i] : 0);
             w_.writeU32(levelCounts ? levelCounts[i] : VK_REMAINING_MIP_LEVELS);
+        }
+        // Optional tail, outside the legacy list. A zero access pair still orders execution.
+        if (hasMemory || dependencyFlags) {
+            w_.writeU32(hasMemory ? 1u : 0u);
+            w_.writeU32(memorySrc);
+            w_.writeU32(memoryDst);
+            w_.writeU32(dependencyFlags);
         }
         w_.endCommand(off);
     }
@@ -636,15 +677,25 @@ public:
         w_.endCommand(off);
     }
 
-    void cmdClearColorImage(uint64_t cmdBufferId, uint64_t imageId,
-                            uint32_t imageLayout,
-                            float r, float g, float b, float a) {
+    void cmdClearImage(uint64_t cb, uint64_t image, uint32_t layout,
+                       const VkClearValue& value, bool depthStencil,
+                       uint32_t count, const VkImageSubresourceRange* ranges) {
         ENC_GUARD;
-        auto off = w_.beginCommand(VN_CMD_vkCmdClearColorImage);
-        w_.writeU64(cmdBufferId);
-        w_.writeU64(imageId);
-        w_.writeU32(imageLayout);
-        w_.writeF32(r); w_.writeF32(g); w_.writeF32(b); w_.writeF32(a);
+        auto off = w_.beginCommand(depthStencil ? VN_CMD_vkCmdClearDepthStencilImage
+                                                : VN_CMD_vkCmdClearColorImage);
+        w_.writeU64(cb);
+        w_.writeU64(image);
+        w_.writeU32(layout);
+        static_assert(sizeof(value) == 16);
+        w_.writeBytes(&value, sizeof(value));
+        w_.writeU32(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            w_.writeU32(ranges[i].aspectMask);
+            w_.writeU32(ranges[i].baseMipLevel);
+            w_.writeU32(ranges[i].levelCount);
+            w_.writeU32(ranges[i].baseArrayLayer);
+            w_.writeU32(ranges[i].layerCount);
+        }
         w_.endCommand(off);
     }
 #endif // VK_VERSION_1_0
@@ -1002,10 +1053,11 @@ public:
 
     // --- Sync ---
 
-    void cmdCreateSemaphore(uint64_t deviceId, uint64_t semId, uint32_t flags = 0) {
+    void cmdCreateSemaphore(uint64_t deviceId, uint64_t semId, uint32_t flags = 0, bool timeline = false, uint64_t initial = 0) {
         ENC_GUARD;
         auto off = w_.beginCommand(VN_CMD_vkCreateSemaphore);
         vn_encode_vkCreateSemaphore(&w_, deviceId, semId, flags);
+        if (timeline) w_.writeU64(initial);
         w_.endCommand(off);
     }
 
@@ -1086,7 +1138,7 @@ public:
 
     void cmdQueueSubmit(uint64_t queueId, uint64_t cmdBufferId,
                         uint64_t waitSemaphoreId, uint64_t signalSemaphoreId,
-                        uint64_t fenceId) {
+                        uint64_t fenceId, uint64_t waitValue = 0, uint64_t signalValue = 0) {
         ENC_GUARD;
         auto off = w_.beginCommand(VN_CMD_vkQueueSubmit);
         w_.writeU64(queueId);
@@ -1094,6 +1146,10 @@ public:
         w_.writeU64(waitSemaphoreId);
         w_.writeU64(signalSemaphoreId);
         w_.writeU64(fenceId);
+        if (waitValue || signalValue) {
+            w_.writeU64(waitValue);
+            w_.writeU64(signalValue);
+        }
         w_.endCommand(off);
     }
 

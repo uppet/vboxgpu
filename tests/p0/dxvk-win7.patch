@@ -1,0 +1,127 @@
+diff --git a/src/util/util_gdi.cpp b/src/util/util_gdi.cpp
+index 988d9d7..cb0c0d2 100644
+--- a/src/util/util_gdi.cpp
++++ b/src/util/util_gdi.cpp
+@@ -109,6 +109,60 @@ namespace dxvk {
+     return -1;
+   }
+ #else
++  // Optional WDDM entry points. Win7 cannot load a DLL that imports them
++  // statically. Keep the real API on newer systems and reject unsupported
++  // sharing operations explicitly (STATUS_NOT_SUPPORTED).
++  template<typename Fn>
++  static Fn optionalGdi(const char* name) {
++    HMODULE mod = GetModuleHandleW(L"gdi32.dll");
++    return mod ? reinterpret_cast<Fn>(GetProcAddress(mod, name)) : nullptr;
++  }
++
++  NTSTATUS WINAPI D3DKMTCreateKeyedMutex2(D3DKMT_CREATEKEYEDMUTEX2 *desc) {
++    static auto fn = optionalGdi<decltype(&D3DKMTCreateKeyedMutex2)>("D3DKMTCreateKeyedMutex2");
++    return fn ? fn(desc) : static_cast<NTSTATUS>(0xC00000BBu);
++  }
++
++  NTSTATUS WINAPI D3DKMTDestroyKeyedMutex(const D3DKMT_DESTROYKEYEDMUTEX *desc) {
++    static auto fn = optionalGdi<decltype(&D3DKMTDestroyKeyedMutex)>("D3DKMTDestroyKeyedMutex");
++    return fn ? fn(desc) : static_cast<NTSTATUS>(0xC00000BBu);
++  }
++
++  NTSTATUS WINAPI D3DKMTOpenKeyedMutex(D3DKMT_OPENKEYEDMUTEX *desc) {
++    static auto fn = optionalGdi<decltype(&D3DKMTOpenKeyedMutex)>("D3DKMTOpenKeyedMutex");
++    return fn ? fn(desc) : static_cast<NTSTATUS>(0xC00000BBu);
++  }
++
++  NTSTATUS WINAPI D3DKMTOpenAdapterFromLuid(D3DKMT_OPENADAPTERFROMLUID *desc) {
++    static auto fn = optionalGdi<decltype(&D3DKMTOpenAdapterFromLuid)>("D3DKMTOpenAdapterFromLuid");
++    return fn ? fn(desc) : static_cast<NTSTATUS>(0xC00000BBu);
++  }
++
++  NTSTATUS WINAPI D3DKMTOpenResource2(D3DKMT_OPENRESOURCE *desc) {
++    static auto fn = optionalGdi<decltype(&D3DKMTOpenResource2)>("D3DKMTOpenResource2");
++    return fn ? fn(desc) : static_cast<NTSTATUS>(0xC00000BBu);
++  }
++
++  NTSTATUS WINAPI D3DKMTOpenResourceFromNtHandle(D3DKMT_OPENRESOURCEFROMNTHANDLE *desc) {
++    static auto fn = optionalGdi<decltype(&D3DKMTOpenResourceFromNtHandle)>("D3DKMTOpenResourceFromNtHandle");
++    return fn ? fn(desc) : static_cast<NTSTATUS>(0xC00000BBu);
++  }
++
++  NTSTATUS WINAPI D3DKMTOpenSyncObjectFromNtHandle(D3DKMT_OPENSYNCOBJECTFROMNTHANDLE *desc) {
++    static auto fn = optionalGdi<decltype(&D3DKMTOpenSyncObjectFromNtHandle)>("D3DKMTOpenSyncObjectFromNtHandle");
++    return fn ? fn(desc) : static_cast<NTSTATUS>(0xC00000BBu);
++  }
++
++  NTSTATUS WINAPI D3DKMTQueryResourceInfoFromNtHandle(D3DKMT_QUERYRESOURCEINFOFROMNTHANDLE *desc) {
++    static auto fn = optionalGdi<decltype(&D3DKMTQueryResourceInfoFromNtHandle)>("D3DKMTQueryResourceInfoFromNtHandle");
++    return fn ? fn(desc) : static_cast<NTSTATUS>(0xC00000BBu);
++  }
++
++  NTSTATUS WINAPI D3DKMTShareObjects(UINT count, const D3DKMT_HANDLE *handles, OBJECT_ATTRIBUTES *attr, UINT access, HANDLE *handle) {
++    static auto fn = optionalGdi<decltype(&D3DKMTShareObjects)>("D3DKMTShareObjects");
++    return fn ? fn(count, handles, attr, access, handle) : static_cast<NTSTATUS>(0xC00000BBu);
++  }
++
+   static NTSTATUS WINAPI NoD3DKMTAcquireKeyedMutex(D3DKMT_ACQUIREKEYEDMUTEX *desc) {
+     return -1;
+   }
+diff --git a/src/util/util_gdi.h b/src/util/util_gdi.h
+index b715e34..e54dc69 100644
+--- a/src/util/util_gdi.h
++++ b/src/util/util_gdi.h
+@@ -433,21 +433,57 @@ namespace dxvk {
+   EXTERN_C WINBASEAPI NTSTATUS WINAPI D3DKMTCloseAdapter(const D3DKMT_CLOSEADAPTER *desc);
+   EXTERN_C WINBASEAPI NTSTATUS WINAPI D3DKMTCreateDCFromMemory(D3DKMT_CREATEDCFROMMEMORY *desc);
+   EXTERN_C WINBASEAPI NTSTATUS WINAPI D3DKMTCreateDevice(D3DKMT_CREATEDEVICE *desc);
++#ifdef _WIN32
++  NTSTATUS WINAPI D3DKMTCreateKeyedMutex2(D3DKMT_CREATEKEYEDMUTEX2 *desc);
++#else
+   EXTERN_C WINBASEAPI NTSTATUS WINAPI D3DKMTCreateKeyedMutex2(D3DKMT_CREATEKEYEDMUTEX2 *desc);
++#endif
+   EXTERN_C WINBASEAPI NTSTATUS WINAPI D3DKMTDestroyAllocation(const D3DKMT_DESTROYALLOCATION *desc);
+   EXTERN_C WINBASEAPI NTSTATUS WINAPI D3DKMTDestroyDCFromMemory(const D3DKMT_DESTROYDCFROMMEMORY *desc);
+   EXTERN_C WINBASEAPI NTSTATUS WINAPI D3DKMTDestroyDevice(const D3DKMT_DESTROYDEVICE *desc);
++#ifdef _WIN32
++  NTSTATUS WINAPI D3DKMTDestroyKeyedMutex(const D3DKMT_DESTROYKEYEDMUTEX *desc);
++#else
+   EXTERN_C WINBASEAPI NTSTATUS WINAPI D3DKMTDestroyKeyedMutex(const D3DKMT_DESTROYKEYEDMUTEX *desc);
++#endif
+   EXTERN_C WINBASEAPI NTSTATUS WINAPI D3DKMTDestroySynchronizationObject(const D3DKMT_DESTROYSYNCHRONIZATIONOBJECT *desc);
+   EXTERN_C WINBASEAPI NTSTATUS WINAPI D3DKMTEscape(const D3DKMT_ESCAPE *desc);
++#ifdef _WIN32
++  NTSTATUS WINAPI D3DKMTOpenAdapterFromLuid(D3DKMT_OPENADAPTERFROMLUID *desc);
++#else
+   EXTERN_C WINBASEAPI NTSTATUS WINAPI D3DKMTOpenAdapterFromLuid(D3DKMT_OPENADAPTERFROMLUID *desc);
++#endif
++#ifdef _WIN32
++  NTSTATUS WINAPI D3DKMTOpenKeyedMutex(D3DKMT_OPENKEYEDMUTEX *desc);
++#else
+   EXTERN_C WINBASEAPI NTSTATUS WINAPI D3DKMTOpenKeyedMutex(D3DKMT_OPENKEYEDMUTEX *desc);
++#endif
++#ifdef _WIN32
++  NTSTATUS WINAPI D3DKMTOpenResource2(D3DKMT_OPENRESOURCE *desc);
++#else
+   EXTERN_C WINBASEAPI NTSTATUS WINAPI D3DKMTOpenResource2(D3DKMT_OPENRESOURCE *desc);
++#endif
++#ifdef _WIN32
++  NTSTATUS WINAPI D3DKMTOpenResourceFromNtHandle(D3DKMT_OPENRESOURCEFROMNTHANDLE *desc);
++#else
+   EXTERN_C WINBASEAPI NTSTATUS WINAPI D3DKMTOpenResourceFromNtHandle(D3DKMT_OPENRESOURCEFROMNTHANDLE *desc);
++#endif
+   EXTERN_C WINBASEAPI NTSTATUS WINAPI D3DKMTOpenSynchronizationObject(D3DKMT_OPENSYNCHRONIZATIONOBJECT *desc);
++#ifdef _WIN32
++  NTSTATUS WINAPI D3DKMTOpenSyncObjectFromNtHandle(D3DKMT_OPENSYNCOBJECTFROMNTHANDLE *desc);
++#else
+   EXTERN_C WINBASEAPI NTSTATUS WINAPI D3DKMTOpenSyncObjectFromNtHandle(D3DKMT_OPENSYNCOBJECTFROMNTHANDLE *desc);
++#endif
+   EXTERN_C WINBASEAPI NTSTATUS WINAPI D3DKMTQueryResourceInfo(D3DKMT_QUERYRESOURCEINFO *desc);
++#ifdef _WIN32
++  NTSTATUS WINAPI D3DKMTQueryResourceInfoFromNtHandle(D3DKMT_QUERYRESOURCEINFOFROMNTHANDLE *desc);
++#else
+   EXTERN_C WINBASEAPI NTSTATUS WINAPI D3DKMTQueryResourceInfoFromNtHandle(D3DKMT_QUERYRESOURCEINFOFROMNTHANDLE *desc);
++#endif
+   NTSTATUS WINAPI D3DKMTReleaseKeyedMutex(D3DKMT_RELEASEKEYEDMUTEX *desc);
++#ifdef _WIN32
++  NTSTATUS WINAPI D3DKMTShareObjects(UINT count, const D3DKMT_HANDLE *handles, OBJECT_ATTRIBUTES *attr, UINT access, HANDLE *handle);
++#else
+   EXTERN_C WINBASEAPI NTSTATUS WINAPI D3DKMTShareObjects(UINT count, const D3DKMT_HANDLE *handles, OBJECT_ATTRIBUTES *attr, UINT access, HANDLE *handle);
++#endif
+ }

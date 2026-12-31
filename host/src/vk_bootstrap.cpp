@@ -1,6 +1,8 @@
 #include "vk_bootstrap.h"
 #include <cstring>
 #include <algorithm>
+#include <unordered_set>
+#include <mutex>
 
 static VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(
     VkDebugUtilsMessageSeverityFlagBitsEXT severity,
@@ -9,6 +11,10 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(
     void* /*pUserData*/)
 {
     if (severity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT) {
+        static std::mutex m;
+        static std::unordered_set<int32_t> ids;
+        std::lock_guard<std::mutex> l(m);
+        if (!ids.insert(pCallbackData->messageIdNumber).second) return VK_FALSE;
         fprintf(stderr, "[Vulkan] %s\n", pCallbackData->pMessage);
         fflush(stderr);
     }
@@ -41,9 +47,8 @@ void createInstance(VulkanContext& ctx) {
         VK_KHR_WIN32_SURFACE_EXTENSION_NAME,
     };
 
-    // Disable validation layer for host server — the proxy ICD sends commands
-    // that may reference objects in unusual ways, causing false validation errors.
-    bool enableValidation = false;  // disabled: validation layer causes ~34MB/s write throughput (vs expected GBs)
+    const bool enableValidation = getenv("VBOXGPU_VALIDATE") && checkValidationLayerSupport();
+    if (enableValidation) extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
 
     const char* validationLayer = "VK_LAYER_KHRONOS_validation";
 
@@ -193,6 +198,12 @@ void createLogicalDevice(VulkanContext& ctx) {
             if (strcmp(e.extensionName, name) == 0) return true;
         return false;
     };
+    VkPhysicalDeviceRobustness2FeaturesEXT robust{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
+    if (hasExt(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME)) {
+        deviceExtensions.push_back(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
+        eds2Features.pNext = &robust;
+        vkGetPhysicalDeviceFeatures2(ctx.physicalDevice, &deviceFeatures2);
+    }
     if (hasExt(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME))
         deviceExtensions.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
     if (hasExt(VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_EXTENSION_NAME))

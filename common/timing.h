@@ -13,6 +13,7 @@
 #endif
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <chrono>
 
@@ -53,6 +54,7 @@ inline void rtLogWrite(const char* msg) {
 }
 
 #define RT_LOG(seq, tag, fmt, ...) do { \
+    if (!rtLogEnabled()) break; \
     char _rtBuf[512]; \
     snprintf(_rtBuf, sizeof(_rtBuf), "[RT seq=%u %s @%.2fms] " fmt, \
              (unsigned)(seq), (tag), rtNowMs(), ##__VA_ARGS__); \
@@ -62,8 +64,11 @@ inline void rtLogWrite(const char* msg) {
 #else
 
 #define RT_LOG(seq, tag, fmt, ...) \
-    fprintf(stderr, "[RT seq=%u %s @%.2fms] " fmt "\n", \
-            (unsigned)(seq), (tag), rtNowMs(), ##__VA_ARGS__)
+    do { \
+    static const bool quiet = std::getenv("VBOXGPU_QUIET_TIMING") != nullptr; \
+    if (!quiet) fprintf(stderr, "[RT seq=%u %s @%.2fms] " fmt "\n", \
+            (unsigned)(seq), (tag), rtNowMs(), ##__VA_ARGS__); \
+    } while (0)
 
 #endif // VBOXGPU_TIMING_WIN32_LOG
 

@@ -163,21 +163,62 @@ void ClientSession::workerLoop() {
     std::vector<uint8_t> recvBuf(BUF_SIZE);
     std::vector<uint8_t> sendBuf;
 
+    BulkChannel bulk;
+    bool negotiated = false;
     int fpsFrameCount = 0;
     auto fpsLastTime = std::chrono::steady_clock::now();
 
     while (running_) {
         // Receive
         size_t bytesRead = 0;
-        uint32_t frameLen = 0;
-        // Read framed message: [4-byte len][payload]
-        if (!tcp_recv_all(clientSock_, reinterpret_cast<uint8_t*>(&frameLen), 4) ||
-            frameLen > BUF_SIZE ||
-            (frameLen > 0 && !tcp_recv_all(clientSock_, recvBuf.data(), frameLen))) {
+        if (!bulk.recv(clientSock_, recvBuf.data(), recvBuf.size(), bytesRead)) {
             fprintf(stderr, "[Session %d] Client disconnected.\n", id_);
             break;
         }
-        bytesRead = frameLen;
+        const auto frameLen = bytesRead;
+        if (frameLen == 4 && !memcmp(recvBuf.data(), &BulkChannel::hello, 4)) {
+            if (negotiated || !getenv("VBOXGPU_LOOPBACK_ONLY")) break;
+            LARGE_INTEGER ticks;
+            QueryPerformanceCounter(&ticks);
+            uint64_t token = uint64_t(ticks.QuadPart) ^ (uint64_t(GetCurrentThreadId()) << 32);
+            if (!bulk.open(token, true)) token = 0;
+            fprintf(stderr, "[Session %d] bulk share %s\n", id_, token ? "ready" : "unavailable");
+            if (!tcp_send_framed(clientSock_, reinterpret_cast<const uint8_t*>(&token), 8) || !token) break;
+            negotiated = true;
+            continue;
+        }
+        if (!negotiated && frameLen == sizeof(bridge::hello) &&
+            memcmp(recvBuf.data(), &bridge::hello, sizeof(bridge::hello)) == 0) {
+            VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+            VkPhysicalDeviceProperties2 info{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+            info.pNext = &driver;
+            vkGetPhysicalDeviceProperties2(physDevice_, &info);
+            const auto& p = info.properties;
+            bridge::Adapter a{bridge::hello, p.vendorID, p.deviceID, uint32_t(p.deviceType),
+                              p.driverVersion, uint32_t(driver.driverID), p.apiVersion};
+            memcpy(a.name, p.deviceName, sizeof(a.name));
+            for (uint32_t i = 0; i < 7; ++i) {
+                VkFormatProperties fp{};
+                vkGetPhysicalDeviceFormatProperties(physDevice_, VkFormat(VK_FORMAT_D16_UNORM + i), &fp);
+                a.depthFeatures[i][0] = fp.linearTilingFeatures;
+                a.depthFeatures[i][1] = fp.optimalTilingFeatures;
+                a.depthFeatures[i][2] = fp.bufferFeatures;
+            }
+            fprintf(stderr, "[Bridge] %s vendor=%04x device=%04x driver=%u\n",
+                    a.name, a.vendor, a.device, a.driverId);
+            if (!tcp_send_framed(clientSock_, reinterpret_cast<const uint8_t*>(&a), sizeof(a))) break;
+            continue;
+        }
+
+        // Pure query. Do not flush partially recorded CBs or consume a frame.
+        if (frameLen == sizeof(bridge::ImageQuery) &&
+            memcmp(recvBuf.data(), &bridge::queryImage, sizeof(bridge::queryImage)) == 0) {
+            bridge::ImageQuery q;
+            memcpy(&q, recvBuf.data(), sizeof(q));
+            auto reply = decoder_.queryImage(q);
+            if (!bulk.send(clientSock_, reinterpret_cast<const uint8_t*>(&reply), sizeof(reply))) break;
+            continue;
+        }
 
         // Record to dump file if enabled
         if (dumpFile_) {
@@ -252,18 +293,24 @@ void ClientSession::workerLoop() {
         auto now = std::chrono::steady_clock::now();
         auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - fpsLastTime).count();
         if (elapsed >= 1000) {
-            fprintf(stderr, "[Session %d] FPS: %.1f\n", id_, fpsFrameCount * 1000.0 / elapsed);
+            fprintf(stderr, "[Session %d] batches/s: %.1f\n", id_, fpsFrameCount * 1000.0 / elapsed);
             fpsFrameCount = 0;
             fpsLastTime = now;
         }
 
         size_t bdaBytes = 4 + decoder_.pendingBdaResults_.size() * 16;
         constexpr size_t TIMING_BYTES = 48;
+        // (R5) Always-present trailer: 4-byte magic 'EROR' + 4-byte VkResult.
+        // Sticky — once a fatal error is recorded the ICD trips device-lost on
+        // next response without waiting for socket close. Magic disambiguates
+        // from older host versions that don't write this trailer (the ICD
+        // there'd otherwise read random tail bytes as an error code).
+        constexpr size_t ERROR_BYTES = 8;
 
         if (result.valid) {
             uint32_t csz = result.compSize;
-            if (sendBuf.size() < 16 + csz + bdaBytes + TIMING_BYTES)
-                sendBuf.resize(16 + csz + bdaBytes + TIMING_BYTES);
+            if (sendBuf.size() < 16 + csz + bdaBytes + TIMING_BYTES + ERROR_BYTES)
+                sendBuf.resize(16 + csz + bdaBytes + TIMING_BYTES + ERROR_BYTES);
             memcpy(sendBuf.data(),      &imageIndex,    4);
             memcpy(sendBuf.data() + 4,  &result.w,      4);
             memcpy(sendBuf.data() + 8,  &result.h,      4);
@@ -271,8 +318,8 @@ void ClientSession::workerLoop() {
             memcpy(sendBuf.data() + 16, result.compData.data(), csz);
             payloadSize = 16 + csz;
         } else {
-            if (sendBuf.size() < 16 + bdaBytes + TIMING_BYTES)
-                sendBuf.resize(16 + bdaBytes + TIMING_BYTES);
+            if (sendBuf.size() < 16 + bdaBytes + TIMING_BYTES + ERROR_BYTES)
+                sendBuf.resize(16 + bdaBytes + TIMING_BYTES + ERROR_BYTES);
             memset(sendBuf.data(), 0, 16);
             memcpy(sendBuf.data(), &imageIndex, 4);
             payloadSize = 16;
@@ -310,8 +357,26 @@ void ClientSession::workerLoop() {
                payloadSize, (hostSendUs - decoder_.batchRecvUs_) / 1000.0, ftFrameId);
 #endif
 
+        // A recoverable allocation error must never poison the sticky fatal trailer.
+        if (decoder_.allocation_.magic == bridge::alloc) {
+            size_t end = payloadSize + sizeof(bridge::Allocation);
+            if (sendBuf.size() < end) sendBuf.resize(end);
+            memcpy(sendBuf.data() + payloadSize, &decoder_.allocation_, sizeof(bridge::Allocation));
+            payloadSize = end;
+        }
+        // (R5) Append [magic 'EROR'(4)][errCode(4)] trailer. Sticky.
+        {
+            int32_t errCode = decoder_.getFirstVkError();
+            const uint32_t magic = 0x524F5245u; // 'EROR' little-endian
+            if (sendBuf.size() < payloadSize + ERROR_BYTES)
+                sendBuf.resize(payloadSize + ERROR_BYTES);
+            memcpy(sendBuf.data() + payloadSize,     &magic,   4);
+            memcpy(sendBuf.data() + payloadSize + 4, &errCode, 4);
+            payloadSize += ERROR_BYTES;
+        }
+
         // Send framed response — do this BEFORE readback wait (Method-A pipeline)
-        if (!tcp_send_framed(clientSock_, sendBuf.data(), payloadSize)) {
+        if (!bulk.send(clientSock_, sendBuf.data(), payloadSize)) {
             fprintf(stderr, "[Session %d] Send failed.\n", id_);
             break;
         }

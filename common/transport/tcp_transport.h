@@ -43,6 +43,12 @@ static inline bool tcp_recv_all(SOCKET s, uint8_t* buf, size_t size) {
 
 static inline bool tcp_send_framed(SOCKET s, const uint8_t* data, size_t size) {
     uint32_t len = static_cast<uint32_t>(size);
+    if (size <= 1024) {
+        uint8_t packet[1028];
+        memcpy(packet, &len, 4);
+        if (size) memcpy(packet + 4, data, size);
+        return tcp_send_all(s, packet, size + 4);
+    }
     if (!tcp_send_all(s, reinterpret_cast<const uint8_t*>(&len), 4)) return false;
     if (size > 0 && !tcp_send_all(s, data, size)) return false;
     return true;
@@ -57,6 +63,8 @@ static inline bool tcp_recv_framed(SOCKET s, uint8_t* buf, size_t bufSize, size_
     bytesRead = len;
     return true;
 }
+
+#include "bulk_channel.h"
 
 // --- TCP Client (Guest side) ---
 
@@ -94,13 +102,26 @@ public:
         return true;
     }
 
+    bool receiveTimeout(DWORD ms) {
+        return setsockopt(sock_, SOL_SOCKET, SO_RCVTIMEO,
+                          reinterpret_cast<const char*>(&ms), sizeof(ms)) == 0;
+    }
+
+    bool startBulk() {
+        uint64_t token = 0;
+        size_t got = 0;
+        return tcp_send_framed(sock_, reinterpret_cast<const uint8_t*>(&BulkChannel::hello), 4)
+            && tcp_recv_framed(sock_, reinterpret_cast<uint8_t*>(&token), sizeof(token), got)
+            && got == sizeof(token) && bulk_.open(token, false);
+    }
+
     bool send(const uint8_t* data, size_t size) override {
-        return tcp_send_framed(sock_, data, size);
+        return bulk_.send(sock_, data, size);
     }
 
     size_t recv(uint8_t* buf, size_t maxSize) override {
         size_t got = 0;
-        if (!tcp_recv_framed(sock_, buf, maxSize, got)) return 0;
+        if (!bulk_.recv(sock_, buf, maxSize, got)) return 0;
         return got;
     }
 
@@ -112,6 +133,7 @@ public:
     ~TcpSender() { close(); }
 
 private:
+    BulkChannel bulk_;
     SOCKET sock_ = INVALID_SOCKET;
 };
 

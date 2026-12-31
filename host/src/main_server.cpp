@@ -22,9 +22,10 @@
 #pragma comment(lib, "dbghelp.lib")
 
 static void writeDump(EXCEPTION_POINTERS* ep) {
-    CreateDirectoryA("S:\\bld\\vboxgpu\\dumps", NULL);
-    HANDLE hFile = CreateFileA("S:\\bld\\vboxgpu\\dumps\\host_crash.dmp",
-        GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    CreateDirectoryA("dumps", nullptr);
+    char path[128];
+    snprintf(path, sizeof(path), "dumps\\host_%lu_%llu.dmp", GetCurrentProcessId(), GetTickCount64());
+    HANDLE hFile = CreateFileA(path, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hFile != INVALID_HANDLE_VALUE) {
         MINIDUMP_EXCEPTION_INFORMATION mei;
         mei.ThreadId = GetCurrentThreadId();
@@ -34,7 +35,7 @@ static void writeDump(EXCEPTION_POINTERS* ep) {
             (MINIDUMP_TYPE)(MiniDumpNormal | MiniDumpWithDataSegs | MiniDumpWithHandleData),
             ep ? &mei : NULL, NULL, NULL);
         CloseHandle(hFile);
-        fprintf(stderr, "[Host] Crash dump: S:\\bld\\vboxgpu\\dumps\\host_crash.dmp\n");
+        fprintf(stderr, "[Host] Crash dump: %s\n", path);
         fflush(stderr);
     }
 }
@@ -362,7 +363,7 @@ int main(int argc, char* argv[]) {
     }
 
     // --- Quick test (DISABLED to avoid surface reuse issues): ---
-#if 0 can the swapchain display ANYTHING? ---
+#if 0 // can the swapchain display ANYTHING?
     {
         // Create a minimal swapchain on the Host surface
         VkSurfaceCapabilitiesKHR caps;
@@ -477,7 +478,8 @@ int main(int argc, char* argv[]) {
                reinterpret_cast<const char*>(&reuseAddr), sizeof(reuseAddr));
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
+    // VBox NAT maps 10.0.2.2 to host loopback. Allow a local-only test server.
+    addr.sin_addr.s_addr = getenv("VBOXGPU_LOOPBACK_ONLY") ? htonl(INADDR_LOOPBACK) : INADDR_ANY;
     addr.sin_port = htons(port);
     if (::bind(listenSock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
         fprintf(stderr, "[Host] Bind failed: %d\n", WSAGetLastError());

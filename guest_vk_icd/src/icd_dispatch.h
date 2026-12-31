@@ -1,4 +1,5 @@
 #pragma once
+#include "../../common/bridge_protocol.h"
 
 // VBox GPU Bridge — Vulkan ICD (Installable Client Driver)
 // A proxy Vulkan driver that encodes all calls via Venus and sends to Host.
@@ -15,6 +16,8 @@
 #include <vulkan/vulkan.h>
 
 #include <cstdint>
+#include <array>
+#include <map>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -44,6 +47,8 @@ struct IcdState {
     HandleAllocator handles;
     TcpSender transport;
     bool connected = false;
+    VkDriverId remoteDriverId{};
+    VkFormatProperties depthFormats[7]{};
 
     // Object tracking: our handle ID → opaque VkHandle for DXVK
     // We cast uint64_t IDs to Vulkan dispatchable/non-dispatchable handles
@@ -65,6 +70,11 @@ struct IcdState {
     // Surface HWND for frame display (GDI blit)
     HWND presentHwnd = nullptr;
 
+    // Last non-zero surface extent we reported via SurfaceCapabilitiesKHR.
+    // Packed (w << 32) | h. Used as fallback when GetClientRect transiently
+    // returns 0x0 during DXVK device reset / window restore. 0 = no value yet.
+    std::atomic<uint64_t> lastValidExtent_{0};
+
     // Per-frame sync: image index returned by Host (written by recv thread)
     uint32_t currentImageIndex = 0;
 
@@ -79,7 +89,17 @@ struct IcdState {
     };
     std::unordered_map<uint64_t, DescriptorTemplateInfo> descriptorTemplates;
     std::unordered_set<uint64_t> descriptorPoolIds_; // tracked for cleanup on DestroyDevice
-    std::mutex descPoolMutex_;
+    // DXVK-only, opt-in. The encoder lock serializes access with reset/destroy.
+    struct SetBatch {
+        std::vector<VkDescriptorSet> spare;
+        uint32_t next = 8;
+    };
+    struct BatchPool {
+        uint32_t capacity = 0, used = 0;
+        bool exhaustedBatch = false;
+        std::unordered_map<uint64_t, SetBatch> layouts;
+    };
+    std::unordered_map<uint64_t, BatchPool> batchPools;
     // Cross-thread diagnostic timings stored as microseconds in atomic<uint64_t>
     // so 32-bit ICD builds (PE32 for SortTheCourt/Heaven) cannot tear-read.
     std::atomic<uint64_t> lastFlushUs_{0};      // flushMappedMemory time, last QueueSubmit
@@ -101,7 +121,14 @@ struct IcdState {
         bool dirty;  // set true after unmap or explicit flush
     };
     std::vector<MappedRegion> mappedRegions;
-    std::mutex mappedMutex;
+    // timed_mutex so flushMappedMemory can try_lock_for and dump current owner
+    // when blocked too long (deadlock diagnostic).
+    std::timed_mutex mappedMutex;
+    // Owner tracking for mappedMutex. Updated immediately after acquire and
+    // before release at every lock site. Read by flushMappedMemory's timeout
+    // path to identify who is blocking us.
+    std::atomic<uint32_t> mappedMutexOwnerTid_{0};
+    std::atomic<int> mappedMutexOwnerSite_{0}; // 0=none; see MappedSite enum in .cpp
 
     // Shadow memory per VkDeviceMemory: memory_id → {ptr, size}
     // Allocated with MEM_WRITE_WATCH for kernel-level dirty page tracking.
@@ -121,8 +148,11 @@ struct IcdState {
     // Image format tracking: image handle → VkFormat (needed for correct bpp in CopyBufferToImage)
     std::unordered_map<uint64_t, VkFormat> imageFormats;
 
-    // Image memory size tracking: image handle → estimated memory size (for GetImageMemoryRequirements)
-    std::unordered_map<uint64_t, VkDeviceSize> imageMemSizes;
+    // These are protected by encoder.mutex_, except imageReply_ (allocMutex_).
+    std::unordered_map<uint64_t, VkMemoryRequirements> imageRequirements;
+    std::map<std::array<uint32_t, 11>, VkMemoryRequirements> imageCache;
+    uint32_t querySerial_ = 0;
+    bridge::ImageReply imageReply_{};
 
     // Buffer size tracking: buffer handle → actual size
     std::unordered_map<uint64_t, VkDeviceSize> bufferSizes;
@@ -172,6 +202,19 @@ struct IcdState {
     VnEncoder encoder;
     std::mutex encoderMutex;
 
+    // encoder.mutex_ owner tracking (deadlock diagnostic). Set by ENC_LOCK
+    // RAII guard on outermost acquire, cleared on outermost release.
+    // Watchdog reads on SILENT to find who blocks encoder.
+    std::atomic<uint32_t>     encoderOwnerTid_{0};
+    std::atomic<const char*>  encoderOwnerSite_{nullptr};
+
+    // sendBatchLocked send timing tracker — non-zero means a send is in
+    // flight on that thread; watchdog dumps if SILENT coincides with
+    // long-running send.
+    std::atomic<uint32_t>     sendInFlightTid_{0};
+    std::atomic<uint64_t>     sendStartUs_{0};
+    std::atomic<uint32_t>     sendBytesInFlight_{0};
+
     // --- Async recv thread ---
     // sendBatch() sends the current encoder buffer to host (non-blocking).
     // recvLoop() runs in background and receives host responses:
@@ -180,6 +223,37 @@ struct IcdState {
     //   - Signals bdaCV_ for syncGetBufferDeviceAddress
     std::thread recvThread_;
     std::atomic<bool> recvRunning_{false};
+
+    // --- Watchdog: per-ICD-entry counters dumped every 1s ---
+    // Helps diagnose hangs where DXVK stops calling ICD entirely vs ICD itself
+    // blocks on a mutex/condvar. If counter delta stays 0 across watchdog ticks
+    // while game window is unresponsive => DXVK internal lock-up.
+    enum WdCounter {
+        WD_QUEUE_SUBMIT,
+        WD_QUEUE_SUBMIT2,
+        WD_QUEUE_PRESENT,
+        WD_ACQUIRE_NEXT_IMG,
+        WD_WAIT_FENCES,
+        WD_GET_FENCE_STATUS,
+        WD_GET_SEM_CTR,
+        WD_WAIT_SEM,
+        WD_SIGNAL_SEM,
+        WD_MAP_MEM,
+        WD_UNMAP_MEM,
+        WD_FREE_MEM,
+        WD_UPDATE_DESC_SETS,
+        WD_BEGIN_CB,
+        WD_END_CB,
+        WD_RESET_FENCES,
+        WD_FLUSH_BUF_RANGE,
+        WD_COUNT
+    };
+    std::atomic<uint64_t> wdCounters_[WD_COUNT] = {};
+    std::thread wdThread_;
+    std::atomic<bool> wdRunning_{false};
+    void startWatchdog();
+    void stopWatchdog();
+    void watchdogLoop();
 
     // Graceful host-loss handling (Track A1).
     // Set to true on recv failure / protocol error / long timeout. Effects:
@@ -197,9 +271,14 @@ struct IcdState {
         bool isPresent;
         uint32_t seqId;
         uint64_t sendTimestampUs;
+        uint64_t firstSet;
     };
     std::queue<PendingResponse> pendingResponseQueue_;
     std::mutex pendingQueueMutex_;
+    // Allocation callers serialize on encoder.mutex_. recvLoop never takes that lock.
+    std::mutex allocMutex_;
+    std::condition_variable allocCV_;
+    bridge::Allocation allocReply_{};
 
     // Roundtrip timing: monotonic sequence ID for each batch
     uint32_t nextSeqId_ = 0;
@@ -214,12 +293,12 @@ struct IcdState {
     std::mutex bdaMutex_;
     std::condition_variable bdaCV_;
 
-    ~IcdState() { stopRecvThread(); }
+    ~IcdState() { stopWatchdog(); stopRecvThread(); }
     void startRecvThread();
     void stopRecvThread();
     void recvLoop();
     bool sendBatch(bool isPresent); // send encoder buffer; isPresent=true for QueuePresent
-    bool sendBatchLocked(bool isPresent); // caller must hold encoder.mutex_
+    bool sendBatchLocked(bool isPresent, uint64_t firstSet = 0); // caller must hold encoder.mutex_
 
     // Trigger graceful device-lost: clear pending queues, close transport, wake
     // all blocked condvars. Idempotent — safe to call from recv thread on disconnect

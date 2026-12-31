@@ -1,4 +1,5 @@
 #pragma once
+#include "../../common/bridge_protocol.h"
 
 // Host-side Venus command stream decoder.
 // Reads binary commands and executes them on real Vulkan.
@@ -26,12 +27,19 @@
 // The decoder maintains a mapping from stream handle IDs to real Vulkan objects.
 // Swapchain is managed by the host (not a real Venus concept).
 struct HostSwapchain {
-    VkSwapchainKHR swapchain = VK_NULL_HANDLE;
-    std::vector<VkImage> images;
-    std::vector<VkImageView> imageViews;
-    VkFormat format = VK_FORMAT_UNDEFINED;
-    VkExtent2D extent = {};
-    uint32_t currentImageIndex = 0;
+    // Offscreen RT pool — replaces the real VkSwapchainKHR / VkSurfaceKHR
+    // path. We never used the swapchain image for actual presentation
+    // (frames go out via readback → LZ4 → TCP → guest GDI blit), so the
+    // swapchain only existed as a render-target source. The real swapchain
+    // pulled in NVIDIA driver surface-revalidation paths that proved
+    // fragile under rapid resize → DEVICE_LOST. With a plain VkImage pool
+    // we get the same RT semantics with none of that exposure.
+    std::vector<VkImage>        images;
+    std::vector<VkDeviceMemory> imageMems;   // per-image device-local backing
+    std::vector<VkImageView>    imageViews;
+    VkFormat                    format = VK_FORMAT_UNDEFINED;
+    VkExtent2D                  extent = {};
+    uint32_t                    currentImageIndex = 0;
 };
 
 class VnDecoder {
@@ -84,7 +92,8 @@ public:
     const void* getReadbackData() const { return rbReady_ >= 0 ? readback_[rbReady_].mappedPtr : nullptr; }
     uint32_t getReadbackWidth() const { return rbReady_ >= 0 ? readback_[rbReady_].width : 0; }
     uint32_t getReadbackHeight() const { return rbReady_ >= 0 ? readback_[rbReady_].height : 0; }
-    uint32_t getReadbackSize() const { return rbReady_ >= 0 ? static_cast<uint32_t>(readback_[rbReady_].bufferSize) : 0; }
+    // bufferSize is capacity. After shrinking, compress only the current BGRA extent.
+    uint32_t getReadbackSize() const { return getReadbackWidth() * getReadbackHeight() * 4u; }
 
     // Method-A pipeline: deferred readback wait
     // Call after sending response to overlap with guest encoding.
@@ -118,9 +127,9 @@ private:
     void handleCmdDispatchIndirect(VnStreamReader& r);
     void handleCmdFillBuffer(VnStreamReader& r);
     void handleCmdPushConstants(VnStreamReader& r);
-    void handleCreateSemaphore(VnStreamReader& r);
+    void handleCreateSemaphore(VnStreamReader& r, uint32_t cmdSize);
     void handleCreateFence(VnStreamReader& r);
-    void handleQueueSubmit(VnStreamReader& r);
+    void handleQueueSubmit(VnStreamReader& r, uint32_t cmdSize);
     void handleWaitForFences(VnStreamReader& r);
     void handleResetFences(VnStreamReader& r);
     void handleCreateImage(VnStreamReader& r, uint32_t cmdSize = 0);
@@ -166,7 +175,7 @@ private:
     void handleCreateBuffer(VnStreamReader& r);
     void handleBindBufferMemory(VnStreamReader& r);
     void handleCmdClearAttachments(VnStreamReader& r);
-    void handleCmdClearColorImage(VnStreamReader& r);
+    void handleCmdClearImage(VnStreamReader& r, uint32_t size, bool depthStencil);
     void handleWriteMemory(VnStreamReader& r);
     // Destroy / Free handlers
     void handleDestroyBuffer(VnStreamReader& r);
@@ -207,6 +216,10 @@ private:
 
     VkPhysicalDevice physDevice_ = VK_NULL_HANDLE;
     VkDevice device_ = VK_NULL_HANDLE;
+    VkPipelineCache pipelineCache_ = VK_NULL_HANDLE;
+    std::string cachePath_;
+    void loadPipelineCache();
+    void releasePipelineCache();
     VkQueue graphicsQueue_ = VK_NULL_HANDLE;
     uint32_t graphicsFamily_ = 0;
     VkSurfaceKHR surface_ = VK_NULL_HANDLE;
@@ -220,6 +233,8 @@ private:
     std::unordered_map<uint64_t, VkExtent2D> imageSizes_; // image ID → width/height
     std::unordered_map<uint64_t, VkImageLayout> imageLayouts_; // image ID → current layout on host
     std::unordered_map<uint64_t, VkDeviceMemory> deviceMemories_;
+    struct MemoryInfo { VkDeviceSize size; uint32_t type; };
+    std::unordered_map<uint64_t, MemoryInfo> memoryInfo_;
     // Persistent memory maps: memId → base pointer (kept mapped across WriteMemory calls).
     // Eliminates vkMapMemory/vkUnmapMemory per-WriteMemory overhead (major perf bottleneck).
     std::unordered_map<uint64_t, void*> persistentMaps_;
@@ -237,12 +252,8 @@ private:
     std::unordered_map<uint64_t, VkFence> fences_;
     std::unordered_map<uint64_t, VkImageView> imageViews_;
     std::unordered_map<uint64_t, HostSwapchain> swapchains_;
-    bool activeRendering_ = false;
-    bool dbgIs1080p_ = false;  // DIAG: true when current RP targets 1920x1080 RT
-    bool activeRenderingIsSwapchain_ = false; // true if current render pass targets swapchain
-    // Per-CB swapchain tracking: cbId → true if that CB is currently in a swapchain render pass.
-    // Needed because multiple CBs may be recorded concurrently and interleave BeginRendering calls,
-    // making the single bool above unreliable.
+    bool dbgIs1080p_ = false;
+    // Presence means a render pass is open on this CB. Value indicates swapchain use.
     std::unordered_map<uint64_t, bool> cbIsSwapchain_;
     VkSemaphore acquireSemaphore_ = VK_NULL_HANDLE; // for swapchain acquire sync
     VkFence acquireFence_ = VK_NULL_HANDLE;
@@ -276,7 +287,7 @@ private:
     std::vector<PendingSubmitCB> pendingSubmitCBs_;
     // Flush all pending CBs in a single vkQueueSubmit, then clear the pending list.
     // waitSem/sigSem/fence apply to the entire batch (the "last" submit's semaphores).
-    void flushPendingSubmits(VkSemaphore waitSem, VkSemaphore sigSem, VkFence userFence);
+    void flushPendingSubmits(VkSemaphore waitSem, VkSemaphore sigSem, VkFence userFence, uint64_t waitValue = 0, uint64_t signalValue = 0);
 
     // Deferred destroy: collect during batch, execute after GPU is idle
     std::vector<std::function<void()>> pendingDestroys_;
@@ -318,13 +329,17 @@ private:
         void* mapped = nullptr;
         VkDeviceSize capacity = 0;
     };
-    CopyStagingBuf copyStagingBuf_;
-    VkDeviceSize copyStagingUsed_ = 0;  // arena offset: advances per copy, reset per batch
-    bool ensureCopyStagingBuf(VkDeviceSize needed);
-    // Retired staging buffers: CBs spanning multiple batches may still reference old
-    // staging buffer handles after a REALLOC. Keep them alive until cleanup() to avoid
-    // GPU page faults when those CBs are finally submitted and executed.
-    std::vector<CopyStagingBuf> retiredStagingBufs_;
+    // A command buffer may span many TCP packets, and multiple command buffers
+    // can be recorded concurrently. Keep each upload alive until its CB resets.
+    struct UploadArena {
+        CopyStagingBuf current;
+        std::vector<CopyStagingBuf> retired;
+        VkDeviceSize used = 0;
+    };
+    std::unordered_map<uint64_t, UploadArena> uploads_;
+    bool ensureCopyStagingBuf(UploadArena& arena, VkDeviceSize needed);
+    void freeUpload(CopyStagingBuf& buf);
+    std::queue<VkFence> submittedFences_;
 
     // Semaphore pending-signal tracking.
     // Binary semaphores start unsignaled. They enter "pending-signal" state when:
@@ -339,6 +354,9 @@ public:
     // BDA query results: accumulated during execute(), consumed by server
     struct BdaResult { uint64_t bufferId; uint64_t address; };
     std::vector<BdaResult> pendingBdaResults_;
+    bridge::ImageReply queryImage(const bridge::ImageQuery& q);
+    bridge::Allocation allocation_{};
+    uint64_t allocationCalls_ = 0;
 
     // Buffer usage tracking for auto-BDA on BindBufferMemory
     std::unordered_map<uint64_t, uint32_t> bufferUsageFlags_;
@@ -355,6 +373,26 @@ public:
     // Roundtrip timing: seqId from the most recent TimingSeq command in this batch
     uint32_t currentSeqId_ = 0;
     uint64_t batchRecvUs_ = 0;  // set by server before execute()
+
+    // (R5) First fatal VK error seen this session. Sticky — set once, never
+    // cleared. Sent back to ICD via response trailer so guest can trigger
+    // device-removal path without waiting for socket close. 0 = OK, nonzero =
+    // negative VkResult value cast to int32 then to uint32 wire (e.g. -4
+    // VK_ERROR_DEVICE_LOST → 0xFFFFFFFC).
+    std::atomic<int32_t> firstVkError_{0};
+    void recordVkError(VkResult r, const char* where) {
+        if (r >= 0 || r == VK_NOT_READY || r == VK_TIMEOUT ||
+            r == VK_SUBOPTIMAL_KHR) return; // not a fatal error
+        int32_t expected = 0;
+        if (firstVkError_.compare_exchange_strong(expected, (int32_t)r,
+                std::memory_order_acq_rel)) {
+            fprintf(stderr, "[Decoder] FIRST FATAL VK ERROR: %d at %s\n",
+                    (int)r, where ? where : "?");
+        }
+    }
+    int32_t getFirstVkError() const {
+        return firstVkError_.load(std::memory_order_acquire);
+    }
 
     // Cross-batch fence: wait for previous batch's GPU work before WriteMemory.
     // Prevents GPU still reading transform data when CPU overwrites it for next batch.

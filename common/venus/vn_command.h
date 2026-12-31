@@ -109,6 +109,7 @@ enum VnCommandType : uint32_t {
     VN_CMD_vkCmdDispatchIndirect          = 0x1018,
     VN_CMD_vkCreateComputePipelines       = 66,    // Venus standard
     VN_CMD_vkCmdFillBuffer                = 0x1019,
+    VN_CMD_vkCmdClearDepthStencilImage     = 0x101A,
 
     // Extension: swapchain (handled specially by host)
     VN_CMD_BRIDGE_CreateSwapchain          = 0x10000,
