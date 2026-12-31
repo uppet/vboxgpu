@@ -64,9 +64,23 @@ C:\Python313\python.exe -Bu tests\p0\games.py ultrakill --root "%VG%"
 - 只在可信任的 w7 上运行，桌面需解锁并可接收 Win+R。除了上面的网络和 Guest Additions 要求，来宾还要有 C:\Apps\Heaven Benchmark 4.0（bin 里已配套 Win7 x86 DXVK、Vulkan Loader）或 C:\moded\ultrakill。Heaven 复用现有 x86 DXVK 和 Loader，manifest32.json 校验配套清单及新 ICD。ULTRAKILL 使用清单内的 x64 组件。
 - 每轮把程序复制到来宾 %TEMP%\vg-app-*。正常退出后把日志和副本中的 Saves 复制到对应轮次的 out，删除临时游戏目录。不会将进度写回安装目录。原游戏仍可能在用户配置目录和注册表里保存设置。出现异常时查看 copy.log、path.txt 和 host.log。确认应用已退出后再处理残留副本。
 - Heaven 点击 Benchmark 跑完 26 个场景，查看 out/log.html 的引擎统计。ULTRAKILL 建议用相同存档反复跑 0-1 开场、滑铲、拾枪和第一场战斗。out/blits.json 按 ICD 启动后的整秒统计 GDI 成功写入，包含加载、菜单和暂停。按 out/icd.log 的 [Blit] us= 时间戳截取实玩区间。GDI 计数不能证明显示器实际扫描了每一帧。
-- 脚本仅对子进程启用快速传输。VBOXGPU_BULK_DIR 两侧指向本轮独立的共享目录，Host 设置 VBOXGPU_LOOPBACK_ONLY=1。每个方向 4 个 16 MiB 槽位，8 KiB 至 16 MiB 的报文可走共享文件，其余数据仍走 TCP，帧顺序与响应由 TCP 控制。仅限可信应用及虚拟机。普通 TCP 模式两边都不设置该目录。
+- 脚本仅对子进程启用快速传输。VBOXGPU_BULK_DIR 两侧指向本轮独立的共享目录，Host 设置 VBOXGPU_LOOPBACK_ONLY=1。每个方向各 4 个槽位，默认每槽 16 MiB。Heaven 启动器单独设置 VBOXGPU_LARGE_UPLOADS，将上传槽位扩大到 40 MiB，回传仍为 16 MiB，临时空间合计 224 MiB。使用同一版 Host 和 ICD。8 KiB 至对应槽位上限的报文可走共享文件，其余数据仍走 TCP，帧顺序与响应由 TCP 控制。仅限可信应用及虚拟机。普通 TCP 模式两边都不设置该目录。
 - VBOXGPU_DXVK_BATCH=1 适用于大池。无 flags 及 pNext、至少 512 个集合的池按布局分批申请，单批从 8 增长至 256，对特定 DXVK 池额外扩大物理容量。保留逐项申请作为回退路径。VBOXGPU_BLIT_STATS=1 开启 GDI 时间戳。
 - Host 使用每个应用独立的 VBOXGPU_PIPELINE_CACHE，位于 --root 下，来宾共享目录以外。首次使用或设备、驱动缓存标识变化时需要重新编译。若要复测冷启动，在关闭程序后移走对应的 .vkcache 文件。直接运行 Host 时可用 VBOXGPU_PROFILE=1 开启逐命令计时，VBOXGPU_VALIDATE=1 开启已安装的验证层。两者都会影响性能，游戏启动器默认清除这些调试变量。在 games.py heaven 或 ultrakill 命令后添加 --validate，可单独要求 Host 启用已安装的 Vulkan 验证层，查看 host.log。不要把该轮与跑分混用。
+
+### 排查手动视角延迟
+
+`games.py` 启动游戏时默认启用 `VBOXGPU_LOW_LATENCY=1`。Host 发出响应后立即等待本帧的读回栅栏，完成后开始无损压缩。协议仍然要等下一次请求才能带回压缩好的画面。设置 `VBOXGPU_LOW_LATENCY=0` 可对照上一帧读回和默认 LZ4 速度。两种模式均复用压缩缓冲区。独立 Host 和 `run.py` 回归默认保持原时序。回归时可显式开启低延迟模式。
+
+Win7 游戏启动器还会默认设置 `VBOXGPU_WIN7_BASIC=1`。如果来宾桌面合成已开启，游戏连接后会通过 DwmEnableComposition 暂停合成，整个 Win7 桌面的 Aero 外观会暂时改变，可能出现系统提示。仅在游戏进程存活时生效。需要保留 Aero 或复测时，启动前在 Windows 命令提示符执行 `set VBOXGPU_WIN7_BASIC=0`。两个开关互相独立。检查来宾 `out/icd.log` 的 `Win7 DWM composition=0 hr=0x00000000` 和 `host.log` 的 `Low latency`，确认启用状态。
+
+在 Windows 命令提示符里启动 ULTRAKILL Lab，固定 1280×720 和相同画质。通过 Lab 控制台执行 `scene 0-2`，等玩家落地，保持游戏窗口前台，鼠标集成关闭，停止其他操作。第二个命令提示符可运行以下脚本，需要 pywin32。
+
+~~~bat
+C:\Python313\python.exe -B tests\p0\uklab\latency.py --vm w7 --roi 120 71 235 45 --count 50
+~~~
+
+示例矩形使用 480×270 缩略图坐标，适用于 1920×1080 桌面上居中的 720p 窗口。窗口移动时要重选无动画、无 HUD 且转向时颜色明显变化的区域。脚本先测一秒静止噪声，再交替向虚拟机发送水平相对位移。每次记录到来宾显示缓冲区首次显著变化的时间，最多等 400 毫秒。检查 detected、静止噪声及采样耗时，缺失样本需单列。截图轮询本身有开销，结果不包括物理鼠标、宿主 GUI 和显示器扫描。比较时固定同一场景和矩形。
 
 ### ULTRAKILL Demo 1.05 调试与 720p 回归
 

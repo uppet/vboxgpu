@@ -144,7 +144,8 @@ def scenario(root, label, inject=False, negative=False, vm=None, manual=False, f
     env = {k:v for k,v in os.environ.items()
            if not k.startswith(("VK_", "VBOXGPU_", "VBOX_GPU_", "DXVK_"))}
     server = root / "build/host" / CONFIG / "vbox_host_server.exe"
-    host_env = dict(env, VBOXGPU_LOOPBACK_ONLY="1")
+    host_env = dict(env, VBOXGPU_LOOPBACK_ONLY="1",
+                    VBOXGPU_LOW_LATENCY=os.getenv("VBOXGPU_LOW_LATENCY", "0"))
     if batch:
         (run / "bulk").mkdir()
         host_env["VBOXGPU_BULK_DIR"] = str(run / "bulk")

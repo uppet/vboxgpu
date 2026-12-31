@@ -55,6 +55,7 @@ public:
 
     // Set to true to skip GPU readback (saves ~5ms/frame, no frame return to guest)
     bool noReadback_ = false;
+    bool lowLatency_ = false; // immutable once the live session starts
 
     // Execute all commands in the stream. Returns false on error.
     bool execute(const uint8_t* data, size_t size);
@@ -295,7 +296,7 @@ private:
 
     // Double-buffered frame readback infrastructure
     // Slot rbCur_ receives this frame's GPU copy (submitted async, no wait).
-    // Slot 1-rbCur_ holds the previous frame's data (fence already waited).
+    // After replying, wait on this copy in low latency mode or the prior one otherwise.
     struct FrameReadback {
         VkBuffer stagingBuf = VK_NULL_HANDLE;
         VkDeviceMemory stagingMem = VK_NULL_HANDLE;
@@ -304,6 +305,7 @@ private:
         void* mappedPtr = nullptr;
         uint32_t width = 0, height = 0;
         VkDeviceSize bufferSize = 0;
+        bool coherent = false;
     };
     FrameReadback readback_[2];
     bool readbackSubmitted_[2] = {false, false}; // GPU copy submitted, fence not yet waited

@@ -7,6 +7,8 @@
 #endif
 
 #include "icd_dispatch.h"
+#include <dwmapi.h>
+#include <versionhelpers.h>
 #include "../../common/vboxgpu_config.h"
 #include <lz4.h>
 #include <cstring>
@@ -289,6 +291,23 @@ bool IcdState::connectToHost(const char* host, uint16_t port) {
             return false;
         }
         icdDbg("[ICD] bulk share connected");
+        // Only the Win7 game launcher opts in. On this guest the compositor
+        // adds several frames after GDI. Windows releases this process's
+        // request on exit, including after a crash. Do not change a registry
+        // setting or force composition on if it was already off.
+        const char* basic = getenv("VBOXGPU_WIN7_BASIC");
+        if (basic && !strcmp(basic, "1") && IsWindows7OrGreater() && !IsWindows8OrGreater()) {
+            BOOL active = FALSE;
+            HRESULT hr = DwmIsCompositionEnabled(&active);
+            if (SUCCEEDED(hr) && active) {
+                hr = DwmEnableComposition(DWM_EC_DISABLECOMPOSITION);
+                if (SUCCEEDED(hr)) hr = DwmIsCompositionEnabled(&active);
+            }
+            char line[110];
+            snprintf(line, sizeof(line), "[ICD] Win7 DWM composition=%d hr=0x%08lx",
+                     int(active), (unsigned long)hr);
+            icdDbg(line);
+        }
     }
     physDeviceProps.vendorID = a.vendor;
     physDeviceProps.deviceID = a.device;
@@ -566,6 +585,10 @@ bool IcdState::sendBatchLocked(bool isPresent, uint64_t firstSet) {
     encoder.cmdEndOfStreamUnlocked();
     uint64_t tEncodeEnd = rtNowUs();
     size_t sendSize = encoder.size();
+    if (sendSize > bridge::maxBatchBytes) {
+        triggerDeviceLost("single command batch exceeds 256 MiB host limit");
+        return false;
+    }
     uint64_t tTcpStart = rtNowUs();
     sendInFlightTid_.store(GetCurrentThreadId(), std::memory_order_release);
     sendStartUs_.store(tTcpStart, std::memory_order_release);
@@ -3041,6 +3064,15 @@ static VkResult VKAPI_CALL icd_vkGetFenceStatus(VkDevice, VkFence) {
 
 // --- Queue submit ---
 
+// A loading screen may submit hundreds of MiB before the next Present.
+// Send at a complete submit boundary so ordered upload commands cannot
+// accumulate past the receiver limit. Leave space in a 16 MiB bulk slot.
+static VkResult flushLargeSubmitLocked() {
+    if (g_icd.encoder.size() >= (8u << 20) && !g_icd.sendBatchLocked(false))
+        return VK_ERROR_DEVICE_LOST;
+    return VK_SUCCESS;
+}
+
 static VkResult VKAPI_CALL icd_vkQueueSubmit(VkQueue q, uint32_t count, const VkSubmitInfo* pSubmits, VkFence fence) {
     ICD_TRACE("QueueSubmit");
     g_icd.wdCounters_[IcdState::WD_QUEUE_SUBMIT].fetch_add(1, std::memory_order_relaxed);
@@ -3081,7 +3113,7 @@ static VkResult VKAPI_CALL icd_vkQueueSubmit(VkQueue q, uint32_t count, const Vk
             }
         }
     }
-    return VK_SUCCESS;
+    return flushLargeSubmitLocked();
 }
 
 static VkResult VKAPI_CALL icd_vkQueueSubmit2(VkQueue q, uint32_t count, const VkSubmitInfo2* pSubmits, VkFence fence) {
@@ -3120,7 +3152,7 @@ static VkResult VKAPI_CALL icd_vkQueueSubmit2(VkQueue q, uint32_t count, const V
             }
         }
     }
-    return VK_SUCCESS;
+    return flushLargeSubmitLocked();
 }
 
 static VkResult VKAPI_CALL icd_vkQueueWaitIdle(VkQueue) { return VK_SUCCESS; }

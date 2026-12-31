@@ -69,6 +69,10 @@ void ClientSession::start(SOCKET clientSock, const char* dumpDir) {
         if (dumpFile_)
             fprintf(stderr, "[Session %d] Recording to %s\n", id_, path);
     }
+    const char* latency = getenv("VBOXGPU_LOW_LATENCY");
+    decoder_.lowLatency_ = latency && strcmp(latency, "1") == 0;
+    if (decoder_.lowLatency_)
+        fprintf(stderr, "[Session %d] Low latency: current readback, LZ4 acceleration 4\n", id_);
     replay_ = false;
     running_ = true;
     compRunning_ = true;
@@ -96,6 +100,10 @@ void ClientSession::join() {
 }
 
 void ClientSession::compressLoop() {
+    // Exchange owned buffers under the existing locks. Keep the output
+    // allocation at its high water mark; only compSize bytes go on the wire.
+    std::vector<uint8_t> localRaw, compressed;
+    const int acceleration = decoder_.lowLatency_ ? 4 : 1;
     while (compRunning_) {
         std::unique_lock<std::mutex> lock(cjMutex_);
         cjCV_.wait(lock, [&] { return compJob_.valid || !compRunning_; });
@@ -105,22 +113,21 @@ void ClientSession::compressLoop() {
         uint32_t jobFrameId = compJob_.frameId;
         uint64_t jobPresentUs = compJob_.presentUs;
         uint64_t jobReadbackUs = compJob_.readbackUs;
-        std::vector<uint8_t> localRaw = std::move(compJob_.rawData);
+        localRaw.swap(compJob_.rawData);
         compJob_.valid = false;
         lock.unlock();
 
         uint32_t rawSize = static_cast<uint32_t>(localRaw.size());
         int bound = LZ4_compressBound(rawSize);
-        std::vector<uint8_t> compressed(bound);
-        int csz = LZ4_compress_default(
+        if (compressed.size() < static_cast<size_t>(bound)) compressed.resize(bound);
+        int csz = LZ4_compress_fast(
             reinterpret_cast<const char*>(localRaw.data()),
             reinterpret_cast<char*>(compressed.data()),
-            rawSize, bound);
+            rawSize, bound, acceleration);
 
         if (csz > 0) {
-            compressed.resize(csz);
             std::lock_guard<std::mutex> rlock(crMutex_);
-            compResult_.compData      = std::move(compressed);
+            compResult_.compData.swap(compressed);
             compResult_.w             = w;
             compResult_.h             = h;
             compResult_.rawSize       = rawSize;
@@ -159,7 +166,7 @@ void ClientSession::workerLoop() {
     bool disableReadback = (getenv("VBOXGPU_NO_READBACK") != nullptr);
     decoder_.noReadback_ = disableReadback;
 
-    constexpr size_t BUF_SIZE = 256 * 1024 * 1024;
+    constexpr size_t BUF_SIZE = bridge::maxBatchBytes;
     std::vector<uint8_t> recvBuf(BUF_SIZE);
     std::vector<uint8_t> sendBuf;
 
@@ -168,6 +175,7 @@ void ClientSession::workerLoop() {
     int fpsFrameCount = 0;
     auto fpsLastTime = std::chrono::steady_clock::now();
 
+    CompressResult result;
     while (running_) {
         // Receive
         size_t bytesRead = 0;
@@ -274,12 +282,11 @@ void ClientSession::workerLoop() {
         }
 
         // Get compressed result (from previous iteration's compress job)
-        CompressResult result;
+        result.valid = false;
         if (!disableReadback) {
             std::lock_guard<std::mutex> lock(crMutex_);
             if (compResult_.valid) {
-                result = std::move(compResult_);
-                compResult_.valid = false;
+                std::swap(result, compResult_);
             }
         }
 
@@ -386,7 +393,7 @@ void ClientSession::workerLoop() {
         // we complete the readback (fence wait), post compress job, and acquire.
         // This overlaps GPU readback completion with guest-side encoding.
 
-        // 1. Wait for deferred readback fence (should be done — GPU had time during decode)
+        // 1. Wait for the selected readback fence only after sending the reply.
         decoder_.completeReadback();
 
         // 2. Post readback data to compress thread

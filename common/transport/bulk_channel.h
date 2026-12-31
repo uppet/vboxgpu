@@ -10,11 +10,13 @@
 // exactly one response. A slot cannot be reused until its response is read.
 class BulkChannel {
     static constexpr uint32_t slots = 4;
-    static constexpr uint32_t stride = 16u << 20;
+    static constexpr uint32_t defaultStride = 16u << 20;
+    static constexpr uint32_t uploadStride = 40u << 20;
     static constexpr uint32_t flag = 0x80000000u;
     struct File {
         HANDLE h = INVALID_HANDLE_VALUE;
         std::string owned;
+        uint32_t stride = defaultStride;
         ~File() {
             if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
             if (!owned.empty()) DeleteFileA(owned.c_str());
@@ -29,10 +31,18 @@ class BulkChannel {
             if (h == INVALID_HANDLE_VALUE) return false;
             if (create) {
                 owned = path;
+                // Some x86 games submit 24-36 MiB of textures in one batch.
+                // Expand only the upload lane of paired, opt-in game launches.
+                if (lane == 'u' && getenv("VBOXGPU_LARGE_UPLOADS"))
+                    stride = uploadStride;
                 if (SetFilePointer(h, slots*stride, nullptr, FILE_BEGIN) == INVALID_SET_FILE_POINTER ||
                     !SetEndOfFile(h)) return false;
             }
-            return GetFileSize(h, nullptr) == slots*stride;
+            DWORD high = 0;
+            const DWORD bytes = GetFileSize(h, &high);
+            if (!create && lane == 'u' && bytes == slots * uploadStride)
+                stride = uploadStride;
+            return high == 0 && bytes == slots * stride;
         }
         bool seek(uint32_t seq) {
             return SetFilePointer(h, seq%slots*stride, nullptr, FILE_BEGIN) != INVALID_SET_FILE_POINTER;
@@ -60,7 +70,7 @@ public:
             }
         }
         const auto seq = sent++;
-        if (size >= 8192 && size <= stride && tx.seek(seq)) {
+        if (size >= 8192 && size <= tx.stride && tx.seek(seq)) {
             DWORD n = 0;
             if (WriteFile(tx.h, data, DWORD(size), &n, nullptr) && n == size) {
                 uint32_t len = flag | uint32_t(size);
@@ -77,7 +87,7 @@ public:
         if (got > capacity) return false;
         if (len & flag) {
             DWORD n = 0;
-            if (!got || got > stride || !rx.seek(received.load()) ||
+            if (!got || got > rx.stride || !rx.seek(received.load()) ||
                 !ReadFile(rx.h, data, DWORD(got), &n, nullptr) || n != got) return false;
         } else if (!tcp_recv_all(s, data, got)) return false;
         ++received;

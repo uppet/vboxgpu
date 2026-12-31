@@ -116,12 +116,19 @@ def play(root, vm, game, validate=False, keep_mouse_integration=False, lab=False
         if tas is not None:
             uklab.send(control, ["tape on", "effects lite", f"tas {tas}"])
     cmd = Path(__file__).with_name("game-win7.cmd").read_text(encoding="ascii")
+    basic = os.getenv("VBOXGPU_WIN7_BASIC", "1") == "1"
+    if basic:
+        print("Win7 desktop composition will pause during play. Set VBOXGPU_WIN7_BASIC=0 to keep it.", flush=True)
+    cmd = cmd.replace("@BASIC@", "1" if basic else "0")
     (pack / "play.cmd").write_text(cmd.replace("@TAG@", tag).replace("@GAME@", game),
                                   encoding="ascii", newline="\r\n")
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("VK_", "VBOXGPU_", "VBOX_GPU_", "DXVK_"))}
     env.update(VBOXGPU_LOOPBACK_ONLY="1", VBOXGPU_BULK_DIR=str(out),
+               VBOXGPU_LOW_LATENCY=os.getenv("VBOXGPU_LOW_LATENCY", "1"),
                VBOXGPU_PIPELINE_CACHE=str(root / (game + ".vkcache")))
+    if game == "heaven":
+        env["VBOXGPU_LARGE_UPLOADS"] = "1"
     if not validate:
         env["VBOXGPU_QUIET_TIMING"] = "1"
     if validate:

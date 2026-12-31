@@ -4,6 +4,7 @@
 // Fixed-width, little-endian records shared by Win32/Win64.
 // A framed hello precedes command batches and is excluded from replay files.
 namespace bridge {
+constexpr uint32_t maxBatchBytes = 256u << 20;
 constexpr uint32_t hello = 0x32475056; // VPG2: standalone image queries
 constexpr uint32_t alloc = 0x31435056; // VPC1
 constexpr uint32_t queryImage = 0x32495156;

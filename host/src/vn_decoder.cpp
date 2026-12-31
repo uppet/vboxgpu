@@ -3740,7 +3740,6 @@ void VnDecoder::flushPendingPresents() {
 
         // Submit async readback to current slot (non-blocking).
         // GPU copies RT image → readback_[curSlot] staging buffer.
-        // We will wait for this fence next frame when curSlot becomes prevSlot.
         if (!noReadback_) {
             readbackSubmitted_[curSlot] = readbackFrameAsync(presentIdx, it->second, curSlot);
         }
@@ -3768,7 +3767,10 @@ void VnDecoder::flushPendingPresents() {
 
         // Method-A: defer only readback fence wait to after response send.
         rbReady_ = -1;
-        deferredReadbackSlot_ = (readbackSubmitted_[prevSlot] && !noReadback_) ? prevSlot : -1;
+        // In interactive sessions start compressing this frame immediately
+        // after the reply instead of waiting for the next Present.
+        const int slot = lowLatency_ ? curSlot : prevSlot;
+        deferredReadbackSlot_ = (readbackSubmitted_[slot] && !noReadback_) ? slot : -1;
 
         // Flip write slot for next frame
         rbCur_ = 1 - rbCur_;
@@ -3793,6 +3795,20 @@ void VnDecoder::completeReadback() {
         return;
     }
     readbackSubmitted_[slot] = false;
+    // HOST_CACHED is independent of HOST_COHERENT. Invalidate only after
+    // the transfer has completed, before the CPU copies pixels to the encoder.
+    const auto& rb = readback_[slot];
+    if (!rb.coherent) {
+        VkMappedMemoryRange range{};
+        range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+        range.memory = rb.stagingMem;
+        range.size = VK_WHOLE_SIZE;
+        VkResult vr = vkInvalidateMappedMemoryRanges(device_, 1, &range);
+        if (vr != VK_SUCCESS) {
+            recordVkError(vr, "readback invalidate");
+            return;
+        }
+    }
     rbReady_ = slot;
 #if VBOXGPU_TIMING
     slotTiming_[slot].readbackUs = rtNowUs();
@@ -4417,10 +4433,20 @@ void VnDecoder::ensureReadbackResources(int slot, uint32_t w, uint32_t h) {
         rb.stagingBuf = VK_NULL_HANDLE;
         return;
     }
-    vkBindBufferMemory(device_, rb.stagingBuf, rb.stagingMem, 0);
-
-    // Persistently map for zero-copy reads
-    vkMapMemory(device_, rb.stagingMem, 0, needed, 0, &rb.mappedPtr);
+    // Map the entire allocation so VK_WHOLE_SIZE includes any atom padding.
+    rb.coherent = (memProps.memoryTypes[memType].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+    VkResult vr = vkBindBufferMemory(device_, rb.stagingBuf, rb.stagingMem, 0);
+    if (vr == VK_SUCCESS)
+        vr = vkMapMemory(device_, rb.stagingMem, 0, VK_WHOLE_SIZE, 0, &rb.mappedPtr);
+    if (vr != VK_SUCCESS) {
+        recordVkError(vr, "readback bind/map");
+        vkDestroyBuffer(device_, rb.stagingBuf, nullptr);
+        vkFreeMemory(device_, rb.stagingMem, nullptr);
+        rb.stagingBuf = VK_NULL_HANDLE;
+        rb.stagingMem = VK_NULL_HANDLE;
+        rb.mappedPtr = nullptr;
+        return;
+    }
 
     rb.width = w;
     rb.height = h;
@@ -4430,7 +4456,7 @@ void VnDecoder::ensureReadbackResources(int slot, uint32_t w, uint32_t h) {
 }
 
 // Submit an async readback copy of the swapchain image into readback_[slot].
-// Does NOT wait for the GPU — caller waits via readbackFences_[slot] next frame.
+// The live session waits on the selected fence after sending the reply.
 bool VnDecoder::readbackFrameAsync(uint32_t imageIndex, HostSwapchain& sc, int slot) {
     ensureReadbackResources(slot, sc.extent.width, sc.extent.height);
     FrameReadback& rb = readback_[slot];
@@ -4470,8 +4496,13 @@ bool VnDecoder::readbackFrameAsync(uint32_t imageIndex, HostSwapchain& sc, int s
     barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
     barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     barrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    VkMemoryBarrier hostRead{};
+    hostRead.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    hostRead.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    hostRead.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
     vkCmdPipelineBarrier(rb.cmdBuf, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                         0, 1, &hostRead, 0, nullptr, 1, &barrier);
 
     vkEndCommandBuffer(rb.cmdBuf);
 
@@ -4480,9 +4511,9 @@ bool VnDecoder::readbackFrameAsync(uint32_t imageIndex, HostSwapchain& sc, int s
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &rb.cmdBuf;
 
-    // Reset fence then submit — caller waits on readbackFences_[slot] next frame.
-    vkResetFences(device_, 1, &readbackFences_[slot]);
-    vkQueueSubmit(graphicsQueue_, 1, &submit, readbackFences_[slot]);
-    // No vkWaitForFences here — that's the whole point of double-buffering.
-    return true;
+    VkResult vr = vkResetFences(device_, 1, &readbackFences_[slot]);
+    if (vr == VK_SUCCESS)
+        vr = vkQueueSubmit(graphicsQueue_, 1, &submit, readbackFences_[slot]);
+    if (vr != VK_SUCCESS) recordVkError(vr, "readback submit");
+    return vr == VK_SUCCESS;
 }
