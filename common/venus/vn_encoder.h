@@ -1128,13 +1128,14 @@ public:
     }
 
     void cmdBridgeQueuePresent(uint64_t queueId, uint64_t swapchainId,
-                               uint64_t waitSemaphoreId, const bridge::OverlayRect* overlay = nullptr) {
+                               uint64_t waitSemaphoreId, const bridge::OverlayFrame* overlay = nullptr) {
         ENC_GUARD;
         auto off = w_.beginCommand(VN_CMD_BRIDGE_QueuePresent);
         w_.writeU64(queueId);
         w_.writeU64(swapchainId);
         w_.writeU64(waitSemaphoreId);
-        if (overlay) w_.writeBytes(overlay, sizeof(*overlay));
+        if (overlay)
+            w_.writeBytes(overlay, overlay->hasArrow() ? sizeof(*overlay) : sizeof(overlay->rect));
         w_.endCommand(off);
     }
 

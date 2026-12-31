@@ -3644,7 +3644,9 @@ void VnDecoder::handleBridgeQueuePresent(VnStreamReader& r, uint32_t cmdSize) {
     // Defer present to end of batch — the corresponding QueueSubmit may come later
     // in the stream due to multi-threaded encoding in the ICD.
     PendingPresent pp{queueId, scId, waitSemId};
-    if (cmdSize == 32 + sizeof(pp.overlay) && r.remaining() >= sizeof(pp.overlay))
+    if (cmdSize == 32 + sizeof(pp.overlay.rect) && r.remaining() >= sizeof(pp.overlay.rect))
+        r.readBytes(&pp.overlay.rect, sizeof(pp.overlay.rect));
+    else if (cmdSize == 32 + sizeof(pp.overlay) && r.remaining() >= sizeof(pp.overlay))
         r.readBytes(&pp.overlay, sizeof(pp.overlay));
     pendingPresents_.push_back(pp);
 }

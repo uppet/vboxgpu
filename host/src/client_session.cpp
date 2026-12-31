@@ -170,9 +170,9 @@ void ClientSession::workerLoop() {
     const char* vm = getenv("VBOXGPU_OVERLAY_VM");
     if (vm && !disableReadback && getenv("VBOXGPU_LOOPBACK_ONLY") &&
         overlay.start(reinterpret_cast<HWND>(strtoull(vm, nullptr, 10)))) {
-        decoder_.overlayPresent = [&overlay](const bridge::OverlayRect& rect, VkImage src,
+        decoder_.overlayPresent = [&overlay](const bridge::OverlayFrame& frame, VkImage src,
                                              VkFormat fmt, VkExtent2D size) {
-            return overlay.present(rect, src, fmt, size);
+            return overlay.present(frame, src, fmt, size);
         };
     }
 

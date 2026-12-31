@@ -12,7 +12,7 @@ public:
     explicit HostOverlay(VulkanContext& vk) : vk_(vk) {}
     bool start(HWND vm);
     void stop();
-    bool present(const bridge::OverlayRect&, VkImage src, VkFormat, VkExtent2D);
+    bool present(const bridge::OverlayFrame&, VkImage src, VkFormat, VkExtent2D);
 
 private:
     VulkanContext& vk_;
@@ -22,7 +22,7 @@ private:
     std::thread ui_;
     std::atomic<bool> stopping_{false};
     std::mutex mutex_;
-    bridge::OverlayRect requested_{};
+    bridge::OverlayFrame requested_{};
     ULONGLONG updated_ = 0;
     bool ready_ = false, painted_ = false, visible_ = false;
     void uiLoop();

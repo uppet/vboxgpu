@@ -11,6 +11,69 @@ LRESULT CALLBACK overlayProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     return DefWindowProcW(hwnd, msg, w, l);
 }
 
+// A separate, click-through owned popup leaves both Vulkan images and the
+// real host cursor untouched. Cache the native arrow once on the UI thread.
+struct MenuArrow {
+    HWND hwnd = nullptr;
+    POINT hotspot{}, last{};
+    bool shown = false;
+
+    bool init(HWND owner) {
+        HCURSOR arrow = LoadCursor(nullptr, IDC_ARROW);
+        ICONINFO icon{};
+        if (!arrow || !GetIconInfo(arrow, &icon)) return false;
+        hotspot = {LONG(icon.xHotspot), LONG(icon.yHotspot)};
+        DeleteObject(icon.hbmMask);
+        if (icon.hbmColor) DeleteObject(icon.hbmColor);
+
+        auto instance = GetModuleHandleW(nullptr);
+        WNDCLASSW cls{};
+        cls.hInstance = instance;
+        cls.lpfnWndProc = overlayProc;
+        cls.lpszClassName = L"VBoxGpuMenuArrow";
+        RegisterClassW(&cls);
+        hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW |
+            WS_EX_NOACTIVATE, cls.lpszClassName, L"", WS_POPUP,
+            0, 0, 1, 1, owner, nullptr, instance, nullptr);
+        if (!hwnd) return false;
+
+        SIZE size{GetSystemMetrics(SM_CXCURSOR), GetSystemMetrics(SM_CYCURSOR)};
+        HDC screen = GetDC(nullptr);
+        HDC dc = CreateCompatibleDC(screen);
+        HBITMAP bitmap = CreateCompatibleBitmap(screen, size.cx, size.cy);
+        HGDIOBJ old = SelectObject(dc, bitmap);
+        constexpr COLORREF key = RGB(1, 1, 1);
+        HBRUSH bg = CreateSolidBrush(key);
+        POINT origin{};
+        bool ok = screen && old && bg &&
+            DrawIconEx(dc, 0, 0, arrow, size.cx, size.cy, 0, bg, DI_NORMAL) &&
+            UpdateLayeredWindow(hwnd, screen, nullptr, &size, dc, &origin, key, nullptr, ULW_COLORKEY);
+        if (old) SelectObject(dc, old);
+        DeleteObject(bg);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        ReleaseDC(nullptr, screen);
+        return ok;
+    }
+
+    bool update(bool visible, POINT pt) {
+        pt.x -= hotspot.x;
+        pt.y -= hotspot.y;
+        if (visible) {
+            if (shown && last.x == pt.x && last.y == pt.y) return true;
+            if (!SetWindowPos(hwnd, HWND_TOP, pt.x, pt.y, 0, 0, SWP_NOACTIVATE |
+                              SWP_NOOWNERZORDER | SWP_NOSIZE | SWP_SHOWWINDOW)) return false;
+            last = pt;
+        } else if (shown) {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+        if (shown != visible)
+            fprintf(stderr, "[Overlay] arrow %s\n", visible ? "visible" : "hidden");
+        shown = visible;
+        return true;
+    }
+};
+
 // At 100% scale Qt nests the display and its viewport at identical bounds.
 // Reject conflicting matches, clipped/scrolling guests and scaled views.
 struct Viewport {
@@ -61,18 +124,22 @@ bool HostOverlay::placement(const bridge::OverlayRect& g, RECT& target) const {
 void HostOverlay::uiLoop() {
     RECT last{};
     bool shown = false;
+    MenuArrow arrow;
+    bool arrowReady = arrow.init(window_);
     while (!stopping_) {
         MSG msg{};
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
-        bridge::OverlayRect g;
+        bridge::OverlayFrame frame;
         ULONGLONG stamp;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            g = requested_;
+            frame = requested_;
             stamp = updated_;
         }
         RECT dest{};
-        bool ok = GetTickCount64() - stamp < 350 && placement(g, dest);
+        const auto& g = frame.rect;
+        bool ok = GetTickCount64() - stamp < 350 && placement(g, dest) &&
+                  (!frame.hasArrow() || arrowReady);
         if (ok && !EqualRect(&dest, &last)) {
             ok = SetWindowPos(window_, nullptr, dest.left, dest.top, g.width, g.height,
                               SWP_NOACTIVATE | SWP_NOZORDER) != FALSE;
@@ -81,7 +148,7 @@ void HostOverlay::uiLoop() {
         bool show = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (memcmp(&requested_, &g, sizeof(g)) != 0) ok = false;
+            if (memcmp(&requested_.rect, &g, sizeof(g)) != 0) ok = false;
             ready_ = ok;
             if (!ok) painted_ = false;
             show = ok && painted_;
@@ -104,6 +171,13 @@ void HostOverlay::uiLoop() {
                     shown ? "visible" : "fallback", last.left, last.top, g.width, g.height);
             std::lock_guard<std::mutex> lock(mutex_);
             visible_ = shown;
+        }
+        POINT pt{};
+        if (shown && frame.hasArrow())
+            pt = {dest.left + frame.arrowX, dest.top + frame.arrowY};
+        if (!arrow.update(shown && frame.hasArrow(), pt)) {
+            arrowReady = false;
+            arrow.update(false, {});
         }
         MsgWaitForMultipleObjects(0, nullptr, FALSE, 12, QS_ALLINPUT);
     }
@@ -302,8 +376,9 @@ VkResult HostOverlay::copyFrame(VkImage src, VkExtent2D size) {
     return vkQueuePresentKHR(vk_.graphicsQueue, &present);
 }
 
-bool HostOverlay::present(const bridge::OverlayRect& r, VkImage src, VkFormat fmt, VkExtent2D size) {
+bool HostOverlay::present(const bridge::OverlayFrame& frame, VkImage src, VkFormat fmt, VkExtent2D size) {
     const auto now = GetTickCount64();
+    const auto& r = frame.rect;
     ++frames_;
     if (now - lastStats_ >= 1000) {
         fprintf(stderr, "[Overlay] frames=%llu presented=%llu guest=%d,%d %ux%u\n",
@@ -319,10 +394,10 @@ bool HostOverlay::present(const bridge::OverlayRect& r, VkImage src, VkFormat fm
     {
         std::lock_guard<std::mutex> lock(mutex_);
         updated_ = now;
-        if (!valid || memcmp(&requested_, &r, sizeof(r))) {
-            requested_ = valid ? r : bridge::OverlayRect{};
+        // Cursor motion must not invalidate the surface or force a readback.
+        if (!valid || memcmp(&requested_.rect, &r, sizeof(r)))
             painted_ = ready_ = false;
-        }
+        requested_ = valid ? frame : bridge::OverlayFrame{};
         if (!ready_) return false;
     }
     if (!chain_ || extent_.width != size.width || extent_.height != size.height) {

@@ -2464,7 +2464,7 @@ static VkResult VKAPI_CALL icd_vkAcquireNextImageKHR(
 
 // Only direct-present a fully visible foreground client. Never paint over
 // another guest window, an open menu, or the non-client frame.
-static bridge::OverlayRect guestClientRect(HWND client) {
+static bridge::OverlayFrame guestOverlayFrame(HWND client) {
     if (!client || GetSystemMetrics(SM_CMONITORS) != 1) return {};
     HWND root = GetAncestor(client, GA_ROOT);
     if (!root || GetForegroundWindow() != root || !IsWindowVisible(client) || IsIconic(root))
@@ -2489,8 +2489,19 @@ static bridge::OverlayRect guestClientRect(HWND client) {
         above = GetWindow(above, GW_HWNDNEXT);
     }
     if (above != root) return {};
-    return {r.left, r.top, uint32_t(r.right-r.left), uint32_t(r.bottom-r.top),
-            uint32_t(w), uint32_t(h)};
+    bridge::OverlayFrame frame{{r.left, r.top, uint32_t(r.right-r.left),
+                                uint32_t(r.bottom-r.top), uint32_t(w), uint32_t(h)}};
+    // The OS cursor lives above the guest framebuffer, outside the Vulkan image.
+    // Preserve custom pointers via the normal guest display. Never send handles.
+    CURSORINFO ci{sizeof(ci)};
+    if (!GetCursorInfo(&ci)) return {};
+    if ((ci.flags & CURSOR_SHOWING) && PtInRect(&r, ci.ptScreenPos)) {
+        static HCURSOR arrow = LoadCursor(nullptr, IDC_ARROW);
+        if (!arrow || ci.hCursor != arrow) return {};
+        frame.arrowX = ci.ptScreenPos.x - r.left;
+        frame.arrowY = ci.ptScreenPos.y - r.top;
+    }
+    return frame;
 }
 
 static VkResult VKAPI_CALL icd_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR* pInfo)
@@ -2502,11 +2513,11 @@ static VkResult VKAPI_CALL icd_vkQueuePresentKHR(VkQueue q, const VkPresentInfoK
         const char* mode = getenv("VBOXGPU_OVERLAY");
         return mode && !strcmp(mode, "1");
     }();
-    bridge::OverlayRect rect{};
-    if (overlay) rect = guestClientRect(g_icd.presentHwnd);
+    bridge::OverlayFrame frame{};
+    if (overlay) frame = guestOverlayFrame(g_icd.presentHwnd);
     g_icd.encoder.cmdBridgeQueuePresent(2, // H_QUEUE
         ndToId((uint64_t)pInfo->pSwapchains[0]),
-        pInfo->waitSemaphoreCount > 0 ? ndToId((uint64_t)pInfo->pWaitSemaphores[0]) : 0, overlay ? &rect : nullptr);
+        pInfo->waitSemaphoreCount > 0 ? ndToId((uint64_t)pInfo->pWaitSemaphores[0]) : 0, overlay ? &frame : nullptr);
 
     // Walk pNext for VkSwapchainPresentFenceInfoEXT (sType=1000275001) —
     // DXVK presenter attaches fences that must be signaled after present completes.

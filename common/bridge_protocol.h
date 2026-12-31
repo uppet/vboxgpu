@@ -15,6 +15,16 @@ struct OverlayRect {
     uint32_t width, height, desktopWidth, desktopHeight;
 };
 static_assert(sizeof(OverlayRect) == 24);
+// Only append the client-relative hotspot for a visible standard arrow.
+// Older rect-only captures and hidden cursors have no extra payload.
+struct OverlayFrame {
+    OverlayRect rect{};
+    int32_t arrowX = -1, arrowY = -1;
+    bool hasArrow() const {
+        return uint32_t(arrowX) < rect.width && uint32_t(arrowY) < rect.height;
+    }
+};
+static_assert(sizeof(OverlayFrame) == 32);
 struct ImageQuery {
     uint32_t magic, serial;
     uint32_t type, format, width, height, depth, levels, layers, samples, tiling, usage, flags;
