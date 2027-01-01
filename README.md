@@ -1,148 +1,94 @@
-# VBox GPU Bridge
+# VBoxGPU · 在 VirtualBox 的 Windows 7 里运行 DX11 程序
 
-为 VirtualBox Windows 7 虚拟机提供 DX11 级别 3D 加速。
+如果你的游戏或旧软件需要 DirectX 11，而 Windows 7 虚拟机用不上电脑里的显卡，可以试试 VBoxGPU。程序仍在虚拟机里运行，由外面的 Windows 电脑负责渲染。你可以只给选中的程序开启加速。
 
-## 工作原理
+**[下载桌面版 P0 预览包（Windows，约 14 MB）](https://github.com/uppet/vboxgpu/releases/download/desktop-p0/VBoxGPU-Desktop-P0.zip)**　·　[发布说明和校验文件](https://github.com/uppet/vboxgpu/releases/tag/desktop-p0)
 
-```
-Guest (VM)                               Host (物理机)
-┌──────────────────────┐                ┌──────────────────────┐
-│ DX11 App (32/64-bit) │                │                      │
-│   ↓                  │                │  Venus Decoder       │
-│ DXVK 2.7.1           │    TCP loopback│   ↓                  │
-│  (DX11 → Vulkan)     │ ─────────────→ │  Host Vulkan GPU     │
-│   ↓                  │  Venus 命令流  │   ↓                  │
-│ ICD Proxy            │ ←───────────── │  LZ4 压缩帧回传      │
-│ (vbox_vulkan.dll)    │  压缩帧数据    │  回传至 Guest 显示   │
-└──────────────────────┘                └──────────────────────┘
-```
+只需下载上面的完整 ZIP，里面已经包含电脑和虚拟机两端的工具。无需编程、编译或手动复制 DLL。GitHub 绿色 **Code** 按钮下载的是源码。游戏和测试软件请自行准备。
 
-Guest 侧的 DXVK 将 DX11 调用翻译为 Vulkan，经我们的 ICD 代理拦截后序列化为 Venus 命令流，通过 TCP 传输到 Host，Host 解码后调用真实 Vulkan GPU 渲染，渲染结果 LZ4 压缩后回传 Guest 显示。
+> 这是未签名的实验版本，适合在自己信任的本机虚拟机上试用。首次使用建议先做虚拟机快照。一次连接一台虚拟机，运行一个加速程序。请避开带反作弊、进程保护或必须以管理员身份运行的程序。
 
-## 最近一次 Win7 实测
+## 开始前，分清两个桌面
 
-ULTRAKILL Demo 1.05 在 Windows 7 SP1 虚拟机里跑完了普通难度的六关，从 0-1 一直到致谢画面。宿主机使用 Radeon RX 9070 XT。TAS 在本次运行中没有人工接管，保留了检查点恢复和一次同关重载。
+| 在哪里操作 | 需要准备什么 |
+| --- | --- |
+| **电脑（Host，宿主机）** | 64 位 Windows，支持 Vulkan 的显卡和驱动，.NET Framework 4.x，VirtualBox 7 图形界面 |
+| **虚拟机（Guest，来宾）** | 已实测 Windows 7 SP1 64 位，启用 .NET Framework 3.5，安装 VirtualBox 增强功能（Guest Additions），网卡 1 使用默认 NAT |
 
-这次以 1280×720 运行，关闭像素化、简化部分特效。按来宾成功绘制的完整活动秒统计，平均 41.97 FPS，744 秒中有 24 秒低于 30 FPS。录制工具在来宾最终显示之前采样，文件的 60 FPS 时间轴不能用来推算游戏帧率。
+如果虚拟机还没有增强功能，在虚拟机窗口的 **设备** 菜单里选择 **安装增强功能**，到 Win7 的光驱中运行 `VBoxWindowsAdditions.exe`，完成后重启 Win7。这里需要的是来宾的共享文件夹功能，无需安装 Extension Pack。
 
-[录像说明和章节](tests/p0/uklab/DEMO.md) · [Win7 构建和回归](tests/p0/README.md) · [TAS 脚本及录制](tests/p0/uklab/TAS.md)
+## 第一次安装
 
-当前测试包使用配套的 VPG2 Host 和 ICD。控制消息经 TCP 传送，在可信的本地虚拟机中可用临时共享目录传输大块数据。请同时更新两端。
+### 1．在电脑上连接虚拟机
 
-### 已验证游戏
-| 游戏 | 引擎 | 架构 | 状态 |
-|------|------|------|------|
-| SortTheCourt | Unity 5.3 | 32-bit | ✓ 60 FPS 可玩 |
-| ULTRAKILL Demo 1.05 | Unity | 64-bit | Win7 720p 普通难度六关通过，仍有掉帧，画面兼容性待继续验证 |
+1. 启动虚拟机，登录 Win7 桌面，保留虚拟机窗口。
+2. 在外面的 Windows 电脑上右击下载的 ZIP，选择 **全部解压**。打开解压后的 **Host** 文件夹，双击 **Install-Host.cmd**。
+3. 在 **VBoxGPU Host** 窗口中选中你的虚拟机，点击 **连接**。看到 **已连接 · 等待应用启动** 就可以进入下一步。保持这个窗口运行。
 
-### 已完成功能
+![宿主机连接成功后，列表显示虚拟机名称，右侧按钮变成断开连接](docs/desktop/host.png)
 
-**渲染核心**
-- [x] Vulkan ICD 代理框架（Vulkan 1.3, 60+ 扩展，DXVK 2.7.1 兼容）
-- [x] Venus 命令流编解码（完整 Vulkan 命令子集）
-- [x] Dynamic Rendering（VK_KHR_dynamic_rendering）
-- [x] 深度测试（5 个深度动态状态 + depth attachment）
-- [x] Alpha blend（全 blend state 序列化）
-- [x] BDA (BufferDeviceAddress) 同步转发（DXVK 2.7.1 必需）
-- [x] 大型 mapped memory 传输（16MB+ descriptor heap 全量 flush）
+图中的 `w7` 是示例机器的名称，你不需要给自己的虚拟机改名。
 
-**GPU 资源序列化**
-- [x] Image / Memory / ImageView / Sampler
-- [x] Buffer（含 SHADER_DEVICE_ADDRESS）
-- [x] DescriptorSet / DescriptorLayout / PipelineLayout
-- [x] Swapchain / Framebuffer / RenderPass
-- [x] 资源销毁全链路（15 个 vkDestroy*/vkFreeMemory）
+### 2．在 Win7 里安装来宾工具
 
-**传输层**
-- [x] TCP loopback（Host server 独立线程，窗口始终响应）
-- [x] 命令流录制/回放（--dump / --replay 模式）
-- [x] 画面回传：LZ4 压缩 + 异步 recv + GDI StretchDIBits（~60 FPS）
-- [x] 双缓冲 readback（GPU copy 与 CPU 发送流水线化）
+切换到 **虚拟机里的 Win7 桌面**，按 **Win + R**，在“运行”框输入下面这一行并按回车。
 
-**兼容性**
-- [x] 32-bit ICD（build32 目录，支持 PE32 游戏）
-- [x] Venus codegen 框架（59/67 API 可自动生成，按需集成）
-
-### 待完成（M1.6 剩余 / M2 规划）
-- [ ] Stencil test
-- [ ] Mipmap 生成/采样
-- [ ] 多 Render Target (MRT)
-- [ ] Mapped memory 增量传输（dirty tracking 优化，当前全量）
-- [ ] 更多像素格式（BC 压缩纹理、R16、R32F）
-- [ ] 阶段二：WDDM UMD 驱动下沉（脱离 DXVK 魔改）
-
-## 项目结构
-
-```
-common/
-  venus/              命令编解码 (vn_command.h, vn_encoder.h, vn_stream.h)
-  vboxgpu_config.h    全局配置（dirty tracking 阈值等）
-
-guest_vk_icd/         Vulkan ICD 代理 → vbox_vulkan.dll (32/64-bit)
-  src/icd_dispatch.cpp   Vulkan 入口 + Venus 编码 + flush 策略
-
-host/
-  src/
-    main_server.cpp      TCP server 模式入口
-    vk_bootstrap.cpp     Vulkan 设备初始化
-    vn_decoder.cpp       命令解码 + 真实 Vulkan 执行
-    win_capture.cpp      画面捕获 + LZ4 压缩回传
-
-scripts/
-  disasm_cmdstream.py    命令流反汇编工具
-
-tests/
-  dx11_triangle/         静态三角形测试
-  dx11_depth_test/       深度测试
-  dx11_multi_blend/      多物体 + alpha blend
-  SortTheCourt/          Unity 5.3 游戏测试
-  UltraKill/             本地游戏副本，需自行准备
-  p0/                    Win7 回归、应用启动、TAS 和回传帧录制
+```text
+\\VBOXSVR\VBoxGPU\Install.cmd
 ```
 
-## 构建
+安装完成后，Win7 桌面上会出现 **VBoxGPU Guest Tools**。如果不方便复制命令，可以在 Win7 资源管理器地址栏输入 `\\VBOXSVR\VBoxGPU`，双击里面的 **Install.cmd**。
 
-需要 Windows 10/11 + Visual Studio 2022 + Vulkan SDK 1.3.216.0+。
+### 3．在 Win7 里添加第一个程序
 
-```bash
-# 64-bit（Host server + 64-bit ICD）
-cmake -S . -B build -G "Visual Studio 17 2022"
-cmake --build build --config Debug --target vbox_host_server
-cmake --build build --config Debug --target vbox_vk_icd
+1. 先关闭游戏和同目录下的其他程序。打开 **VBoxGPU Guest Tools**，点击 **添加应用**，或把游戏的 `.exe` 拖进窗口。找不到文件时，可以右击原来的快捷方式，选择 **打开文件位置**。
+2. 选真正运行游戏的程序。例如 ULTRAKILL 选 `ULTRAKILL.exe`，Heaven 4.0 选安装目录下的 `bin\Heaven.exe`。工具会自动选择 32 位或 64 位组件。
+3. 如果出现 **文件冲突**，先看清文件名。确认允许临时备份和替换后再继续。无法判断时选 **否**，原文件会保留。
+4. 第一次建议保持 **Fast 直显**，点击 **启动**。示例中的两款程序已预设为 1280 × 720 窗口模式。第一次打开列表是空的，需要自己添加应用。
 
-# 32-bit ICD（SortTheCourt 等 PE32 游戏需要）
-cmake -S . -B build32 -G "Visual Studio 17 2022" -A Win32
-cmake --build build32 --config Debug --target vbox_vk_icd
-```
+![来宾工具列出已添加的两个程序，可在下方设置 Fast 直显、相对鼠标、启用和禁用](docs/desktop/guest.png)
 
-## 运行（SortTheCourt 示例）
+## 以后怎么用
 
-```bash
-# 1. 部署 32-bit ICD
-cp build32/guest_vk_icd/Debug/vbox_vulkan.dll tests/SortTheCourt/
+**开机后**，登录 Win7，在电脑上打开 **VBoxGPU Host**。它会记住上次连接的虚拟机。等状态显示已连接，在 Win7 桌面双击 **游戏名 - VBoxGPU** 即可。只有通过这个新快捷方式或工具内的 **启动** 按钮才会请求加速。
 
-# 2. 启动 Host server
-build/host/Debug/vbox_host_server.exe
+**玩完后**，正常退出游戏，等 Host 再次显示“等待应用启动”再关掉它。工具只在运行期间往应用目录放入图形组件，退出后恢复原件。存档、模组和配置沿用原目录，游戏本身写入的进度会保留。
 
-# 3. 启动游戏（新终端）
-export VK_ICD_FILENAMES='S:\bld\vboxgpu\tests\SortTheCourt\vbox_icd.json'
-export VK_LOADER_LAYERS_DISABLE='*'
-cd tests/SortTheCourt && ./SortTheCourt.exe -screen-width 800 -screen-height 600
-```
+| 想做什么 | 在 Win7 的 Guest Tools 里怎么操作 |
+| --- | --- |
+| 暂停某个应用的加速 | 选中它，点击 **禁用**。下次使用该快捷方式会按原有环境启动，保留启动参数 |
+| 重新启用或修改参数 | 调整选项后点击 **启用并保存** |
+| 射击游戏里不能转动视角 | 勾选 **相对鼠标（FPS）** 后保存，重启游戏并点击游戏窗口。默认用右 Ctrl 释放鼠标 |
+| 画面错位、闪烁或需要在虚拟机内录屏 | 先把虚拟机缩放调到 100%，让游戏完整可见。仍有问题就取消 **Fast 直显**，保存后重启，改用画面回传 |
+| 意外断电或强制结束后需要还原 | 先关闭应用，打开 Guest Tools，点击 **恢复文件**。遇到文件已变化的提示，请保留备份和恢复记录 |
 
-## 调试工具
+## 遇到问题
 
-```bash
-# 录制命令流 dump
-vbox_host_server.exe --dump dumps/sc.bin
+| 现象 | 先检查这里 |
+| --- | --- |
+| Host 列表为空 | 确认 Win7 已登录，使用普通 VirtualBox 窗口，点击 **刷新** |
+| 找不到 `\\VBOXSVR\VBoxGPU` | 确认 Host 显示已连接，命令是在 Win7 里输入的。检查增强功能，重启 Win7 后重新连接 |
+| 能安装，启动却连不上 | 检查网卡 1 的 NAT 设置，确认来宾可通过 `10.0.2.2` 访问宿主回环端口。升级时请同时更新两端 |
+| 拒绝访问或提示文件占用 | 使用当前用户可写的本地应用目录，关闭同目录程序。不要手动替换系统目录中的 DLL |
+| 仍然失败 | 两端都可点 **打开日志**。提交问题时附上应用版本、显卡、VirtualBox 版本、报错文字和 Fast 是否开启。分享日志前请隐去个人路径 |
 
-# 回放 dump（不需要游戏）
-vbox_host_server.exe --replay dumps/sc.bin
+更多说明见 [恢复、升级、卸载与日志位置](desktop/README.md#恢复与升级)。
 
-# 反汇编命令流
-python3 scripts/disasm_cmdstream.py dumps/sc.bin --max-batches 5
-```
+## 实测范围
 
-## 许可证
+| 程序 | 桌面版 P0 的验收结果 |
+| --- | --- |
+| ULTRAKILL Demo 1.05（64 位） | 从 Win7 桌面快捷方式进入 720p 主菜单，Fast 直显生效，鼠标可见并能点击 Options |
+| Unigine Heaven 4.0（32 位） | 从 Win7 桌面快捷方式进入 DX11 实时渲染场景，720p Fast 直显生效 |
 
-GPLv3（与 VirtualBox 一致）
+两款程序正常退出后，原有 11 个图形文件逐一通过 SHA-256 比对。另用测试程序强制结束启动器，确认应用运行期间不会提前还原，应用退出后能自动恢复。
+
+此前用画面回传模式完成过 [ULTRAKILL 普通难度六关测试和录像](tests/p0/uklab/DEMO.md)。那次在 Radeon RX 9070 XT 上按来宾完成绘制的活动秒统计，平均 41.97 FPS，744 秒中有 24 秒低于 30 FPS。桌面版这次验证了安装、启动、交互和恢复，尚未重新跑完整流程。其他应用的兼容性和帧率会有差异。
+
+## 开发者资料
+
+来宾内的 DXVK 把 D3D11 调用转换成 Vulkan 命令，VBoxGPU 将命令传给宿主机的显卡执行。Fast 将画面直接显示在虚拟机窗口的对应位置。失焦、遮挡或无法精确对齐时，工具可切回压缩画面回传。加速范围限于选中的应用，无法替代原生 Win7 显卡驱动的兼容性测试。
+
+[渲染架构和编译](docs/development.md) · [桌面工具打包与测试](desktop/README.md#开发与回归) · [Win7 回归测试](tests/p0/README.md) · [TAS 与录制](tests/p0/uklab/TAS.md)
+
+VBoxGPU 使用 [GPLv3](LICENSE)。[第三方组件说明](desktop/NOTICE.md)
