@@ -27,7 +27,10 @@ namespace VBoxGPU {
             mouse=Path.Combine(state,"mouse.owner");
             previous=Path.Combine(state,"package.owner");
         }
-        void Note(string line){Shared.Log(Root,vm.Name+"  "+line);status(line);}
+        string warning="";
+        void Display(string line){status(line+(warning==""?"":"\n"+warning));}
+        void Note(string line){Shared.Log(Root,vm.Name+"  "+line);Display(line);}
+        void Warn(string line){warning=line;Shared.Log(Root,vm.Name+"  "+line);status(line);}
         void ResetMouse() {
             try {
                 if(File.Exists(mouse)) {
@@ -35,7 +38,7 @@ namespace VBoxGPU {
                     if(!File.Exists(mouse)) Shared.Log(Root,"Restored mouse integration "+vm.Name);
                 }
             }
-            catch(Exception e){Note("鼠标集成需要检查 · "+e.Message);}
+            catch(Exception e){Warn("鼠标集成需要检查 · "+e.Message);}
         }
         void Cleanup(string share,string path) {
             try{vm.Remove(share,path);}catch(Exception e){Note(e.Message);}
@@ -118,6 +121,7 @@ namespace VBoxGPU {
             }
         }
         void Serve(string prefix,string[] request) {
+            warning="";
             bool fast=request[3]=="fast";
             string stamp=DateTime.Now.ToString("yyyyMMdd-HHmmss")+"-"+Shared.Token().Substring(0,6);
             string work=Path.Combine(state,stamp);
@@ -158,7 +162,7 @@ namespace VBoxGPU {
                             if(a.Data.StartsWith("[Overlay] swapchain"))mode=a.Data.Contains("IMMEDIATE")?"Fast":"同步直显";
                             if(a.Data.StartsWith("[Overlay] visible"))changed=mode;
                             if(a.Data.StartsWith("[Overlay] fallback"))changed="正在回传";
-                            if(changed!=null)status(vm.Name+"    ·    "+changed);
+                            if(changed!=null)Display(vm.Name+"    ·    "+changed);
                         }
                     };
                     p.OutputDataReceived+=read;p.ErrorDataReceived+=read;
@@ -171,21 +175,37 @@ namespace VBoxGPU {
                             vm.Mouse(mouse,false);
                             Shared.Log(Root,"Relative mouse active "+vm.Name);
                         }
-                        catch(Exception e){Note("请手动关闭鼠标集成 · "+e.Message);}
+                        catch(Exception e){Warn("请手动关闭鼠标集成 · "+e.Message);}
                     }
                     Reply(prefix,port.ToString());
                     Note(vm.Name+"    ·    "+mode+"    ·    "+request[2]);
                     Stopwatch idle=Stopwatch.StartNew();
                     DateTime heartbeat=DateTime.MinValue;
+                    bool paused=false;
+                    long nextCheck=10;
                     while(!Stop && !p.HasExited && vm.Alive && !File.Exists(prefix+".stop")) {
                         DateTime write=File.GetLastWriteTimeUtc(prefix+".live");
-                        if(heartbeat!=write){heartbeat=write;idle.Restart();}
-                        if(idle.Elapsed.TotalSeconds>40){Note("来宾失去响应，正在释放资源。");break;}
+                        if(heartbeat!=write) {
+                            heartbeat=write;idle.Restart();nextCheck=10;
+                            if(paused) {paused=false;Note(vm.Name+" · 已恢复 · "+mode);}
+                        }
+                        if(idle.Elapsed.TotalSeconds>=nextCheck) {
+                            nextCheck+=5;
+                            string info=vm.Info();
+                            if(info.Contains("VMState=\"paused\"")) {
+                                if(!paused)Note("虚拟机已暂停，保留渲染会话。");
+                                paused=true;idle.Restart();nextCheck=5;
+                            } else if(paused) {
+                                paused=false;idle.Restart();nextCheck=10;Note("等待虚拟机恢复通信。");
+                            }
+                        }
+                        if(idle.Elapsed.TotalSeconds>40){Warn("来宾失去响应，请重新启动应用。");break;}
                         Thread.Sleep(350);
                     }
-                    if(p.HasExited && !File.Exists(prefix+".stop"))Note("渲染器意外退出，请重新启动应用。");
+                    if(p.HasExited && !File.Exists(prefix+".stop"))Warn("渲染器意外退出，请重新启动应用。");
                 }
             } finally {
+                Drop(prefix+".ready");
                 ResetMouse();
                 Note("已连接 "+vm.Name+"    ·    等待应用启动");
             }

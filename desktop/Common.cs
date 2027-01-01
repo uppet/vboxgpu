@@ -7,12 +7,17 @@ using System.Windows.Forms;
 using System.Drawing;
 using System.Reflection;
 using System.Xml.Serialization;
+using System.Xml;
 
 namespace VBoxGPU {
     internal static class Shared {
         public const string PackageShare = "VBoxGPU", DataShare = "VBoxGPUData";
         public static readonly string Home = AppDomain.CurrentDomain.BaseDirectory;
+#if INSTALL_TEST
+        public static readonly string Local = Path.Combine(Home,"Sandbox");
+#else
         public static readonly string Local = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"VBoxGPU");
+#endif
         public static string Token() { return Guid.NewGuid().ToString("N"); }
         public static string Hash(string file) {
             using (Stream input = File.OpenRead(file))
@@ -36,7 +41,9 @@ namespace VBoxGPU {
             else File.Move(tmp,file);
         }
         public static T Read<T>(string file) {
-            using (Stream stream = File.OpenRead(file)) return (T)new XmlSerializer(typeof(T)).Deserialize(stream);
+            XmlReaderSettings settings=new XmlReaderSettings();
+            settings.XmlResolver=null;
+            using(XmlReader reader=XmlReader.Create(file,settings))return (T)new XmlSerializer(typeof(T)).Deserialize(reader);
         }
         public static string Quote(string s) {
             Require(s.IndexOf('"') < 0,"参数含有无效的引号。");
@@ -62,7 +69,24 @@ namespace VBoxGPU {
         static object Prop(object obj,string name,params object[] args) {
             return obj.GetType().InvokeMember(name,args.Length==0?BindingFlags.GetProperty:BindingFlags.SetProperty,null,obj,args);
         }
+        public static void RemoveLinks(string target,string args) {
+            Type shell=Type.GetTypeFromProgID("WScript.Shell");
+            object ws=Activator.CreateInstance(shell);
+            string desktop=Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+            foreach(string file in Directory.GetFiles(desktop,"*VBoxGPU*.lnk")) {
+                try {
+                    object link=shell.InvokeMember("CreateShortcut",BindingFlags.InvokeMethod,null,ws,new object[]{file});
+                    string actual=(string)Prop(link,"Arguments");
+                    if(String.Equals((string)Prop(link,"TargetPath"),target,StringComparison.OrdinalIgnoreCase) &&
+                        (args==null || actual==args) && (string)Prop(link,"Description")=="VBoxGPU Desktop "+actual)
+                        File.Delete(file);
+                } catch(System.Reflection.TargetInvocationException) {}
+            }
+        }
         public static void Shortcut(string name,string args,string icon) {
+            Shortcut(name,args,icon,Application.ExecutablePath);
+        }
+        public static void Shortcut(string name,string args,string icon,string target) {
             string file=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),name+".lnk");
             Type shell=Type.GetTypeFromProgID("WScript.Shell");
             object ws=Activator.CreateInstance(shell);
@@ -70,12 +94,12 @@ namespace VBoxGPU {
             if(File.Exists(file)) {
                 if((string)Prop(link,"Description")!="VBoxGPU Desktop "+args) {
                     Shared.Require(args.StartsWith("launch ")&&!name.EndsWith(args.Substring(7,5)),"存在同名快捷方式，未覆盖 "+file);
-                    Shortcut(name+" "+args.Substring(7,5),args,icon);return;
+                    Shortcut(name+" "+args.Substring(7,5),args,icon,target);return;
                 }
             }
-            Prop(link,"TargetPath",Application.ExecutablePath);
+            Prop(link,"TargetPath",target);
             Prop(link,"Arguments",args);
-            Prop(link,"WorkingDirectory",Shared.Home);
+            Prop(link,"WorkingDirectory",Path.GetDirectoryName(target));
             Prop(link,"IconLocation",icon+",0");
             Prop(link,"Description","VBoxGPU Desktop "+args);
             link.GetType().InvokeMember("Save",BindingFlags.InvokeMethod,null,link,null);

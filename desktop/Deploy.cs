@@ -28,7 +28,14 @@ namespace VBoxGPU {
 #else
         public static readonly string State=Path.Combine(Shared.Local,"Guest");
 #endif
-        public static readonly string JournalFile=Path.Combine(State,"pending.xml");
+        public static string Record(string id) {
+            Shared.Require(System.Text.RegularExpressions.Regex.IsMatch(id,"^[a-f0-9]{32}$"),"无效的会话编号。");
+            return Path.Combine(State,"pending-"+id+".xml");
+        }
+        public static string[] Pending() {return Directory.GetFiles(State,"pending*.xml");}
+        static bool Matches(Journal j,string target) {
+            return target==null || String.Equals(j.Directory,Path.GetDirectoryName(target),StringComparison.OrdinalIgnoreCase);
+        }
         public static readonly string Profiles=Path.Combine(State,"Apps");
         static readonly string[] Names={"vbox_vulkan.dll","vbox_icd.json","vulkan-1.dll","d3dcompiler_47.dll","dxgi.dll","d3d11.dll"};
         public static string Machine(string path,bool library) {
@@ -44,12 +51,39 @@ namespace VBoxGPU {
                             int flags=f.ReadUInt16(), format=f.ReadUInt16();
                             Shared.Require((flags&2)!=0 && ((flags&8192)!=0)==library,"无效的 PE 文件类型 "+path);
                             if(cpu==0x8664 && format==0x20b) return "x64";
-                            if(cpu==0x14c && format==0x10b) return "x86";
+                            if(cpu==0x14c && format==0x10b) {
+                                if(!library && (IntPtr.Size==8 || !String.IsNullOrEmpty(Environment.GetEnvironmentVariable("PROCESSOR_ARCHITEW6432")))
+                                   && AnyCpu(f,pe))return "x64";
+                                return "x86";
+                            }
                         }
                     }
                 }
             }
             throw new InvalidDataException("只支持 x86 和 x64 Windows 程序。");
+        }
+        // A PE32 image can be managed IL. Read the CLR flags without loading the application.
+        static bool AnyCpu(BinaryReader r,long pe) {
+            r.BaseStream.Position=pe+6;
+            int count=r.ReadUInt16();
+            r.BaseStream.Position=pe+20;
+            int size=r.ReadUInt16();
+            if(size<216)return false;
+            long opt=pe+24;
+            r.BaseStream.Position=opt+92;
+            if(r.ReadUInt32()<15)return false;
+            r.BaseStream.Position=opt+96+14*8;
+            long clr=r.ReadUInt32();
+            if(clr==0)return false;
+            for(int i=0;i<count;i++) {
+                r.BaseStream.Position=opt+size+i*40+12;
+                long va=r.ReadUInt32(),length=r.ReadUInt32(),start=r.ReadUInt32();
+                if(clr<va || clr+20>va+length)continue;
+                r.BaseStream.Position=start+clr-va+16;
+                uint flags=r.ReadUInt32();
+                return (flags&0x20003)==1; // ILONLY, neither 32BITREQUIRED nor 32BITPREFERRED
+            }
+            throw new InvalidDataException("找不到 CLR 程序头。");
         }
         static void CheckDir(string dir) {
             Shared.Require(Path.IsPathRooted(dir) && !dir.StartsWith(@"\\") &&
@@ -110,6 +144,20 @@ namespace VBoxGPU {
             }
             return j;
         }
+        public static string Existing(Profile p) {
+            List<string> found=new List<string>();
+            foreach(string name in Names) {
+                string file=Path.Combine(Path.GetDirectoryName(p.Target),name);
+                if(!File.Exists(file))continue;
+                string note="";
+                if(name.EndsWith(".dll")) {
+                    try { string arch=Machine(file,true);note=arch==p.Architecture?" ("+arch+")":" ("+arch+"，位数不同)"; }
+                    catch(Exception){note=" (无法识别)";}
+                }
+                found.Add(name+note);
+            }
+            return String.Join("、",found.ToArray());
+        }
         static string Backup(Journal j,Item f) {
             return Path.Combine(j.Directory,".vg-"+j.Id+"-"+f.Name+".bak");
         }
@@ -119,14 +167,15 @@ namespace VBoxGPU {
             using(File.Open(file,FileMode.Open,FileAccess.Read,FileShare.None)) {}
         }
         public static void Install(Profile p,Journal j) {
-            Shared.Require(!File.Exists(JournalFile),"有待恢复的会话，请先恢复。");
+            foreach(string file in Pending())
+                Shared.Require(!Matches(Shared.Read<Journal>(file),p.Target),"该目录仍有待恢复的会话。");
             NotRunning(p.Target);
             foreach(Item f in j.Files) {
                 string file=Path.Combine(j.Directory,f.Name);
                 Exclusive(file);
                 Shared.Require(!File.Exists(Backup(j,f)) && !File.Exists(Backup(j,f)+".new"),"备份名冲突。");
             }
-            Shared.Save(JournalFile,j);
+            Shared.Save(Record(j.Id),j);
             foreach(Item f in j.Files) {
                 string dst=Path.Combine(j.Directory,f.Name), old=Backup(j,f), tmp=old+".new";
                 File.Copy(Component(p.Architecture,f.Name),tmp,false);
@@ -140,39 +189,46 @@ namespace VBoxGPU {
                 File.Move(tmp,dst);
             }
         }
-        public static void Restore() {
-            if(!File.Exists(JournalFile)) return;
-            Journal j=Shared.Read<Journal>(JournalFile);
-            CheckDir(j.Directory);
-            Shared.Require(System.Text.RegularExpressions.Regex.IsMatch(j.Id,"^[a-f0-9]{32}$") &&
-                Path.GetDirectoryName(j.Target)==j.Directory,"恢复记录无效。");
-            NotRunning(j.Target);
-            // Check every file before the first rollback. Keep both versions
-            // and the journal if another tool replaced a deployed component.
-            foreach(Item f in j.Files) {
-                Shared.Require(Array.IndexOf(Names,f.Name)>=0,"恢复文件清单错误。");
-                string dst=Path.Combine(j.Directory,f.Name),old=Backup(j,f);
-                Exclusive(dst);Exclusive(old);
-                string actual=File.Exists(dst)?Shared.Hash(dst):null;
-                if(f.Old!=null && !File.Exists(old)) {
-                    Shared.Require(actual==f.Old,"原件缺失或有变化，请保留恢复记录 "+dst);
-                } else {
-                    Shared.Require(f.Old==null || Shared.Hash(old)==f.Old,"备份已变化 "+old);
-                    Shared.Require(actual==null || actual==f.Payload,"文件被外部修改，已保留原件和备份 "+dst);
-                }
-            }
-            for(int i=j.Files.Count-1;i>=0;--i) {
-                Item f=j.Files[i];
-                string dst=Path.Combine(j.Directory,f.Name),old=Backup(j,f);
-                if(File.Exists(dst) && (f.Old==null || File.Exists(old))) {
-                    Shared.Require(Shared.Hash(dst)==f.Payload,"恢复冲突 "+dst);
+        static void RestoreOne(Journal j,Item f) {
+            Shared.Require(Array.IndexOf(Names,f.Name)>=0,"恢复文件清单错误。");
+            string dst=Path.Combine(j.Directory,f.Name),old=Backup(j,f);
+            Exclusive(dst);Exclusive(old);
+            string actual=File.Exists(dst)?Shared.Hash(dst):null;
+            if(f.Old!=null && !File.Exists(old)) {
+                Shared.Require(actual==f.Old,"原件缺失或有变化 "+dst);
+            } else {
+                if(f.Old!=null) Shared.Require(Shared.Hash(old)==f.Old,"备份已变化 "+old);
+                if(actual!=null) {
+                    Shared.Require(actual==f.Payload,"检测到外部修改，已保留文件和备份 "+dst);
                     File.Delete(dst);
                 }
-                if(f.Old!=null && File.Exists(old)) File.Move(old,dst);
-                if(File.Exists(old+".new")) File.Delete(old+".new");
+                if(f.Old!=null)File.Move(old,dst);
             }
-            File.Delete(JournalFile);
-            Shared.Log(State,"已恢复 "+j.Target);
+            if(File.Exists(old+".new"))File.Delete(old+".new");
+        }
+        public static void Restore(){Restore(null);}
+        public static void Restore(string target) {
+            List<string> errors=new List<string>();
+            foreach(string file in Pending()) {
+                try {
+                    Journal j=Shared.Read<Journal>(file);
+                    Shared.Require((file==Record(j.Id)||file==Path.Combine(State,"pending.xml")) &&
+                        Path.GetDirectoryName(j.Target)==j.Directory,"恢复记录无效 "+file);
+                    if(!Matches(j,target))continue;
+                    CheckDir(j.Directory);NotRunning(j.Target);
+                    // Persist only unresolved entries. On interruption every action is safe to retry.
+                    int count=j.Files.Count;
+                    for(int i=j.Files.Count-1;i>=0;i--) {
+                        try { RestoreOne(j,j.Files[i]);j.Files.RemoveAt(i); }
+                        catch(Exception e){errors.Add(e.Message);}
+                    }
+                    if(j.Files.Count==0) {
+                        File.Delete(file);
+                        Shared.Log(State,"已恢复 "+j.Target);
+                    } else if(count!=j.Files.Count) Shared.Save(file,j);
+                } catch(Exception e) { errors.Add(e.Message+" ["+file+"]"); }
+            }
+            if(errors.Count!=0)throw new InvalidOperationException(String.Join(Environment.NewLine,errors.ToArray()));
         }
     }
 }

@@ -30,9 +30,18 @@ namespace VBoxGPU {
             si.StandardOutputEncoding=Encoding.UTF8;
             si.EnvironmentVariables["VBOX_CLI_LANGUAGE"]="C";
             using(Process run=System.Diagnostics.Process.Start(si)){
-                string result=run.StandardOutput.ReadToEnd(),err=run.StandardError.ReadToEnd();
+                var errors=new StringBuilder();
+                var output=new StringBuilder();
+                run.OutputDataReceived+=delegate(object sender,DataReceivedEventArgs e){if(e.Data!=null)output.AppendLine(e.Data);};
+                run.ErrorDataReceived+=delegate(object sender,DataReceivedEventArgs e){if(e.Data!=null)errors.AppendLine(e.Data);};
+                run.BeginOutputReadLine();run.BeginErrorReadLine();
+                if(!run.WaitForExit(8000)) {
+                    try {run.Kill();}catch(InvalidOperationException){}
+                    throw new TimeoutException("VirtualBox 管理命令超时，请检查虚拟机状态。");
+                }
                 run.WaitForExit();
-                Shared.Require(run.ExitCode==0,"VirtualBox "+err.Trim());
+                Shared.Require(run.ExitCode==0,"VirtualBox "+errors.ToString().Trim());
+                string result=output.ToString();
                 return result;
             }
         }
@@ -96,7 +105,13 @@ namespace VBoxGPU {
         }
         void MouseOnce(string marker,bool restore) {
             if(!Alive)return;
-            if(restore && (!File.Exists(marker)||File.ReadAllText(marker)!=Owner))return;
+            if(restore) {
+                if(!File.Exists(marker))return;
+                if(File.ReadAllText(marker)!=Owner) {
+                    File.Delete(marker); // Never toggle a different VM window.
+                    return;
+                }
+            }
             var root=AutomationElement.FromHandle(Window);
             var input=Child(Child(root,"UIMenuBar"),"UIActionMenuRuntimeInput");
             var menu=(ExpandCollapsePattern)input.GetCurrentPattern(ExpandCollapsePattern.Pattern);

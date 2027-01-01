@@ -1,6 +1,6 @@
 # VBoxGPU Desktop P0
 
-[图解安装指南](https://github.com/uppet/vboxgpu/blob/desktop-p0/README.md) · [下载匹配的完整包](https://github.com/uppet/vboxgpu/releases/tag/desktop-p0)
+[图解安装指南](https://github.com/uppet/vboxgpu#readme)
 
 这是 Windows 宿主机与 Win7 来宾的桌面预览版。沿用 overlay-fast-v1 的渲染器和两套图形运行库。日常使用无需 Python、源码、游戏副本或远程登录密码。
 
@@ -25,10 +25,13 @@
 
 ## 恢复与升级
 
-- Guest 启动器异常退出时，独立守护进程会等应用关闭后恢复。来宾断电后，请先打开 Guest Tools，再运行原程序。也可点 **恢复文件** 重试。若文件被第三方改动，工具会保留备份和记录并停止，先保存新文件副本，核对 `.vg-*.bak` 与 `%LOCALAPPDATA%\VBoxGPU\Guest\pending.xml`，不要直接删除它们。
+- Guest 启动器异常退出时，独立守护进程会等应用关闭后恢复。来宾断电后，请先打开 Guest Tools，再运行原程序。也可点 **恢复文件** 重试。若文件被第三方改动，工具会保留备份和记录并停止，无冲突的文件会先还原，其他目录可继续使用。请保留新文件副本、同目录的 `.vg-*.bak` 和 `%LOCALAPPDATA%\\VBoxGPU\\Guest\\pending-*.xml`。确认新文件已另行保存后，将冲突文件移出应用目录，点 **恢复文件**。旧版 pending.xml 会自动识别。
 - 正常退出 Host 会撤销临时共享。Host 被强制结束时重新打开并连接同一虚拟机，让它清理遗留共享并尝试恢复该窗口中由它切换的鼠标集成。只有同一个 VirtualBox 进程和窗口才能自动恢复该项。应用连接中断后请退出再启动。
 - 来宾的 **打开日志** 可查看 desktop.log、Logs 和 Apps。宿主日志在 `%LOCALAPPDATA%\VBoxGPU\Host`，按 VM 和会话分目录。关闭应用后可清理历史日志。不要删除活动会话或恢复记录。
-- 升级前关闭游戏、Guest Tools 和 Host，再按首次安装顺序重跑两端安装，保留配置。卸载时先确认应用已关闭、恢复成功且没有 pending.xml，退出 Host，移除对应的 VBoxGPU 快捷方式和 Manager、Tools 文件夹。Host 和 Guest 状态目录可单独保留。
+- **检查原有组件** 会列出同名 DLL 和位数。禁用加速保留原有文件。**移除应用** 只删除配置与本工具创建的快捷方式。配置保存在 Apps，损坏时自动尝试 .bak 并保留损坏副本。没有有效备份时，请重新添加该应用。
+- 升级前关闭游戏、Guest Tools 和 Host，再按首次安装顺序重跑两端安装。请使用同一版本的完整解压包。工具先校验暂存文件再切换目录。原预览版没有安装清单，首次升级会保留 *.previous-* 目录供核对。
+- 卸载时先退出应用和来宾工具，在 Win7 里按 Win + R，运行 %LOCALAPPDATA%\VBoxGPU\Tools\Uninstall.cmd。再关闭 Host，在外面的电脑运行 %LOCALAPPDATA%\VBoxGPU\Manager\Uninstall.cmd。可从原解压目录运行相应的 Uninstall.cmd。卸载保留配置和日志，遇到未解决的恢复冲突会停止。便携运行的 Host 只需在关闭后移除其快捷方式和解压目录。
+- Host 检测到虚拟机暂停时会保留活动会话。关机或保存状态前请先关闭受管应用。连接中断时请先关闭应用，重新连接后再启动。
 
 ## 适用范围
 

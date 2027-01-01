@@ -15,10 +15,32 @@ namespace VBoxGPU {
             Shared.Require(Regex.IsMatch(id,"^[0-9a-f]{32}$"),"配置编号无效。");
             return Path.Combine(Deploy.Profiles,id+".xml");
         }
+        static string profileWarning="";
+        static Profile LoadProfile(string path,string file) {
+            Profile p=Shared.Read<Profile>(path);
+            Shared.Require(p!=null && profilePath(p.Id)==file && Path.IsPathRooted(p.Target) &&
+                p.Target.EndsWith(".exe",StringComparison.OrdinalIgnoreCase) &&
+                (p.Architecture=="x86" || p.Architecture=="x64"),"配置字段无效。");
+            return p;
+        }
         public static List<Profile> List() {
             List<Profile> result=new List<Profile>();
-            foreach(string file in Directory.GetFiles(Deploy.Profiles,"*.xml"))
-                result.Add(Shared.Read<Profile>(file));
+            profileWarning="";
+            foreach(string file in Directory.GetFiles(Deploy.Profiles,"*.xml")) {
+                try {result.Add(LoadProfile(file,file));}
+                catch(Exception e) {
+                    string message="已跳过损坏配置 ";
+                    try {
+                        string backup=file+".bak";
+                        Profile p=LoadProfile(backup,file);
+                        File.Replace(backup,file,file+".bad-"+Shared.Token());
+                        File.Copy(file,backup,false);
+                        result.Add(p);message="已从备份恢复配置 ";
+                    } catch(Exception) {}
+                    profileWarning=message+Path.GetFileName(file)+"，详情见日志。";
+                    Shared.Log(Deploy.State,profileWarning+e.Message);
+                }
+            }
             return result;
         }
         static void Register(Profile p) {
@@ -26,17 +48,22 @@ namespace VBoxGPU {
                 p.Id=old.Id;break;
             }
             Shared.Shortcut(Path.GetFileNameWithoutExtension(p.Target)+" - VBoxGPU","launch "+p.Id,p.Target);
-            Shared.Save(profilePath(p.Id),p);
+            string path=profilePath(p.Id);
+            Shared.Save(path,p);
+            File.Copy(path,path+".bak",true);
         }
         static Profile Find(string arg) {
-            if(Regex.IsMatch(arg,"^[0-9a-f]{32}$")) return Shared.Read<Profile>(profilePath(arg));
+            if(Regex.IsMatch(arg,"^[0-9a-f]{32}$")) {
+                foreach(Profile p in List())if(p.Id==arg)return p;
+                throw new InvalidOperationException("快捷方式对应配置缺失或损坏，请重新添加。");
+            }
             foreach(Profile p in List()) if(String.Equals(p.Target,Path.GetFullPath(arg),StringComparison.OrdinalIgnoreCase)) return p;
             throw new InvalidOperationException("请先添加应用。");
         }
-        static void RestoreWithRetry() {
+        static void RestoreWithRetry(string target) {
             for(int i=0;;i++) {
-                try {Deploy.Restore();return;}
-                catch(IOException) {if(i>=12) throw;Thread.Sleep(250);}
+                try {Deploy.Restore(target);return;}
+                catch(InvalidOperationException) {if(i>=3)throw;Thread.Sleep(250);}
             }
         }
         static string DataFile(string id,string suffix) {return Path.Combine(Data,id+"."+suffix);}
@@ -52,12 +79,7 @@ namespace VBoxGPU {
             if(Info!=null) {Info.Text=s;Info.Refresh();}
         }
         static void Pause(int ms) { if(Info!=null)Application.DoEvents();Thread.Sleep(ms); }
-        static void Recover() {
-            if(!File.Exists(Deploy.JournalFile)) return;
-            string id=Shared.Read<Journal>(Deploy.JournalFile).Id;
-            RestoreWithRetry();
-            if(Regex.IsMatch(id,"^[a-f0-9]{32}$")) Release(id);
-        }
+        static void Recover() {RestoreWithRetry(null);}
         static void Watch(int parent,string id) {
             try {
                 using(Process p=Process.GetProcessById(parent))
@@ -67,17 +89,18 @@ namespace VBoxGPU {
             }
             catch(ArgumentException) {}
             catch(WaitHandleCannotBeOpenedException) {}
-            if(!File.Exists(Deploy.JournalFile)) return;
-            Journal j=Shared.Read<Journal>(Deploy.JournalFile);
+            string journal=Deploy.Record(id);
+            if(!File.Exists(journal)) return;
+            Journal j=Shared.Read<Journal>(journal);
             if(j.Id!=id) return;
             for(;;) {
                 try {
                     Locked(delegate {
-                        if(File.Exists(Deploy.JournalFile) && Shared.Read<Journal>(Deploy.JournalFile).Id==id) Recover();
+                        if(File.Exists(journal) && Shared.Read<Journal>(journal).Id==id) {RestoreWithRetry(j.Target);Release(id);}
                     });
                     return;
                 } catch(Exception e) {
-                    if(!File.Exists(Deploy.JournalFile)) return;
+                    if(!File.Exists(journal)) return;
                     if(Process.GetProcessesByName(Path.GetFileNameWithoutExtension(j.Target)).Length==0) {
                         Shared.Log(Deploy.State,"请手动恢复 "+e.Message);return;
                     }
@@ -127,12 +150,12 @@ namespace VBoxGPU {
             ProcessStartInfo start=new ProcessStartInfo(p.Target,p.Arguments);
             start.WorkingDirectory=Path.GetDirectoryName(p.Target);
             Shared.Require(File.Exists(p.Target),"找不到程序 "+p.Target);
+            RestoreWithRetry(p.Target);
             if(!p.Enabled) {
-                Recover();start.UseShellExecute=false;
+                start.UseShellExecute=false;
                 using(Process app=Process.Start(start)) {Update("已使用原始环境启动。");}
                 return;
             }
-            Recover();
             string id=Shared.Token();
             Journal j=Deploy.Plan(p,id,false);
             string logs=Path.Combine(Path.Combine(Deploy.State,"Logs"),id);
@@ -161,10 +184,24 @@ namespace VBoxGPU {
                     Update((p.Fast?"Fast":"兼容")+" · "+Path.GetFileName(p.Target)+" · 正在运行");
                     if(Window!=null) Window.WindowState=FormWindowState.Minimized;
                     long last=0;
+                    int failures=0;
                     while(!app.WaitForExit(220)) {
                         if(Info!=null) Application.DoEvents();
                         if(DateTime.UtcNow.Ticks-last>20000000) {
-                            try {Heartbeat(id);} catch(IOException) {}
+                            try {
+                                Heartbeat(id);
+                                failures=File.Exists(DataFile(id,"ready"))?0:failures+1;
+                            } catch(IOException) {failures++;}
+                              catch(UnauthorizedAccessException) {failures++;}
+                            if(failures==3) {
+                                const string lost="宿主渲染会话已断开。请关闭应用，重新连接宿主机后再启动。";
+                                Update(lost);
+                                if(Window!=null)Window.WindowState=FormWindowState.Normal;
+                                else if(!Quiet) {
+                                    Thread notify=new Thread(delegate(){MessageBox.Show(lost,"VBoxGPU");});
+                                    notify.IsBackground=true;notify.Start();
+                                }
+                            }
                             last=DateTime.UtcNow.Ticks;
                         }
                     }
@@ -172,7 +209,7 @@ namespace VBoxGPU {
                     ExitCode=app.ExitCode;
                 }
             } finally {
-                try { RestoreWithRetry(); } finally {
+                try { RestoreWithRetry(p.Target); } finally {
                     done.Set();Release(id);
                     if(Window!=null) Window.WindowState=FormWindowState.Normal;
                 }
@@ -180,6 +217,7 @@ namespace VBoxGPU {
             Update("已退出，原始文件已恢复。");
         }
         static int ExitCode;
+        static bool Quiet;
         static Label Info;
         static Form Window;
         static void Preset(Profile p) {
@@ -198,7 +236,7 @@ namespace VBoxGPU {
         }
         static void Gui() {
             Application.EnableVisualStyles();
-            Window=new Form(); Shared.Theme(Window,"来宾工具",440);
+            Window=new Form(); Shared.Theme(Window,"来宾工具",488);
             Shared.Add(Window,new Label(),"选择应用，或拖入 EXE。启用后请使用带 VBoxGPU 名称的桌面快捷方式。",24,64,614,28);
             ListBox box=(ListBox)Shared.Add(Window,new ListBox(),"",24,100,612,125);
             box.BorderStyle=BorderStyle.FixedSingle;
@@ -226,12 +264,16 @@ namespace VBoxGPU {
                 return p;
             };
             Action<string> add=delegate(string file) {
-                Recover();
+                RestoreWithRetry(Path.GetFullPath(file));
                 Profile p=Deploy.Inspect(file,"",false);Preset(p);
+                foreach(Profile current in List()) if(String.Equals(current.Target,p.Target,StringComparison.OrdinalIgnoreCase)) {
+                    p.Arguments=current.Arguments;p.Fast=current.Fast;p.Relative=current.Relative;p.Enabled=current.Enabled;
+                }
                 Deploy.Plan(p,Shared.Token(),true);
-                if(p.Allowed.Count>0 && MessageBox.Show(
+                string existing=Deploy.Existing(p);
+                if(existing!="" && MessageBox.Show(
                     "检测到已有图形组件。仅在运行期间备份并替换以下文件，退出时恢复。请关闭同目录其他程序。是否继续？\n\n"+
-                    String.Join("\n",p.Allowed.ConvertAll<string>(delegate(string x){return x.Split(' ')[0];}).ToArray()),
+                    existing+"\n\n禁用加速后仍会使用这些原有组件。",
                     "文件冲突",MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)!=DialogResult.Yes) return;
                 Register(p);refresh(p.Id);Update("已建立受管快捷方式。重新添加可重新确认文件。");
             };
@@ -246,24 +288,46 @@ namespace VBoxGPU {
             Shared.ActionButton(Window,"启用并保存",143,342,123,delegate{Guard(delegate{
                 Profile p=selected();p.Enabled=true;Register(p);refresh(p.Id);Update("快捷方式已启用加速。");});},false);
             Shared.ActionButton(Window,"禁用",275,342,93,delegate{Guard(delegate{
-                Profile p=selected();p.Enabled=false;Register(p);refresh(p.Id);Update("快捷方式将使用原始环境。");});},false);
+                Profile p=selected();RestoreWithRetry(p.Target);
+                p.Enabled=false;Register(p);refresh(p.Id);Update("快捷方式将使用原始环境。");
+                string existing=Deploy.Existing(p);
+                if(existing!="")MessageBox.Show("已禁用加速。目录中的原有组件仍会生效，可能影响原生启动。\n"+existing,"VBoxGPU");});},false);
             Shared.ActionButton(Window,"恢复文件",377,342,114,delegate{Guard(delegate{Recover();Update("目录已恢复。");});},false);
             Shared.ActionButton(Window,"启动",500,342,136,delegate{ Guard(delegate{Profile p=selected();Register(p);Run(p);});},true);
+            Shared.ActionButton(Window,"检查原有组件",24,439,164,delegate{Guard(delegate{
+                Profile p=selected();RestoreWithRetry(p.Target);
+                string files=Deploy.Existing(p);
+                MessageBox.Show(files==""?"未检测到已知同名文件。":"以下原有组件会保留在目录内。禁用加速不会删除它们。\n\n"+files,"VBoxGPU");
+            });},false);
+            Shared.ActionButton(Window,"移除应用",202,439,130,delegate{Guard(delegate{
+                Profile p=selected();
+                if(MessageBox.Show("仅移除配置和受管快捷方式？游戏文件和存档将保留。","VBoxGPU",MessageBoxButtons.YesNo)!=DialogResult.Yes)return;
+                RestoreWithRetry(p.Target);
+                Shared.RemoveLinks(Exe,"launch "+p.Id);
+                File.Delete(profilePath(p.Id)+".bak");File.Delete(profilePath(p.Id));
+                path.Clear();args.Clear();refresh("");Update("已移除应用。");
+            });},false);
             Window.FormClosing+=delegate(object s,FormClosingEventArgs e){if(Busy && e.CloseReason==CloseReason.UserClosing)e.Cancel=true;};
-            refresh("");Guard(delegate{Recover();Update(Directory.Exists(Data)?"已发现宿主机。":"请在宿主机打开 VBoxGPU Host。");});
+            Guard(delegate{Recover();});
+            refresh("");
+            if(Deploy.Pending().Length>0)Update("有目录待恢复，其他目录仍可使用。请查看日志。");
+            else if(profileWarning!="")Update(profileWarning);
+            else Update(Directory.Exists(Data)?"已发现共享目录。启动时将检查连接。":"请在宿主机打开 VBoxGPU Host。");
             Application.Run(Window);
         }
         [STAThread] static int Main(string[] a) {
             try {
+                Quiet=Array.IndexOf(a,"--quiet")>=0;
                 Directory.CreateDirectory(Deploy.Profiles);
                 if(a.Length==0){Gui();return 0;}
                 if(a[0]=="watch"){Watch(Int32.Parse(a[1]),a[2]);return 0;}
                 Locked(delegate {
-                    Recover();
+                    if(a[0]=="setup" || a[0]=="recover" || a[0]=="restore-all") Recover();
                     if(a[0]=="setup") {
                         Shared.Shortcut("VBoxGPU Guest Tools","",""+Exe);
                         foreach(Profile p in List()) Register(p);
                     } else if(a[0]=="enable"||a[0]=="once"){
+                        RestoreWithRetry(Path.GetFullPath(a[1]));
                         Profile p=Deploy.Inspect(a[1],"",false);Preset(p);
                         int n=Array.IndexOf(a,"--args");
                         if(n>=0)p.Arguments=a[n+1];
@@ -280,7 +344,7 @@ namespace VBoxGPU {
                 return ExitCode;
             } catch(Exception e) {
                 Shared.Log(Deploy.State,e.ToString());
-                if(a.Length>0 && a[0]=="launch" && Array.IndexOf(a,"--quiet")<0)
+                if((a.Length==0 || a[0]=="launch") && !Quiet)
                     MessageBox.Show(e.Message,"VBoxGPU",MessageBoxButtons.OK,MessageBoxIcon.Warning);
                 return 1;
             }

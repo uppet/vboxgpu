@@ -43,7 +43,13 @@ class Smoke {
                 Thread.Sleep(800);
                 Check(File.Exists(Path.Combine(test,"d3d11.dll")),"no early rollback");
             }
-            for(int i=0;i<100&&File.Exists(Path.Combine(test,"d3d11.dll"));i++)Thread.Sleep(100);
+            // d3d11.dll is removed FIRST. Wait for the entire restore operation.
+            string state=Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(args[0])),"Guest");
+            for(int i=0;i<100;i++) {
+                if(File.Exists(original) && Directory.GetFiles(test).Length==5 &&
+                    Directory.GetFiles(state,"pending*.xml").Length==0)break;
+                Thread.Sleep(100);
+            }
             Check(File.Exists(Path.Combine(test,"finished")),"child survived launcher exit");
             Check(File.ReadAllText(original)=="original"&&Directory.GetFiles(test).Length==5,"rollback after launcher killed");
             Check(File.ReadAllText(sentinel)=="do not touch","sentinel preserved");

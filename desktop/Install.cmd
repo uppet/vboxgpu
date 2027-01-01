@@ -1,24 +1,22 @@
 @echo off
 setlocal
-set "dest=%LOCALAPPDATA%\VBoxGPU\Tools"
-pushd "%~dp0" || goto failed
-if not exist "%dest%" mkdir "%dest%" || goto failed
-if not exist "%dest%\VBoxGPU.exe" goto install
-start "" /wait "%dest%\VBoxGPU.exe" recover
-if errorlevel 1 goto failed
-:install
-for %%d in (x86 x64 licenses) do (
- xcopy ".\%%d" "%dest%\%%d\" /e /i /y /q >nul
+set "source=%~dp0."
+set "helper=%TEMP%\VBoxGPU-%RANDOM%-%RANDOM%"
+mkdir "%helper%" || exit /b 1
+copy /b "%~dp0Maintenance.exe" "%helper%\Maintenance.exe" >nul || goto failed
+cd /d "%helper%" || goto failed
+(
+ start "" /wait "%helper%\Maintenance.exe" install "%source%" "%~1"
  if errorlevel 1 goto failed
+ cd /d "%TEMP%"
+ del "%helper%\Maintenance.exe"
+ rmdir "%helper%"
+ exit /b 0
 )
-for %%f in (runtime.txt VBoxGPU.exe) do copy /b /y "%%f" "%dest%\%%f" >nul || goto failed
-popd
-cd /d "%dest%"
-start "" /wait "%dest%\VBoxGPU.exe" setup
-if errorlevel 1 goto failed
-if /i not "%~1"=="--quiet" start "" "%dest%\VBoxGPU.exe"
-exit /b 0
 :failed
-echo VBoxGPU setup failed. Close all apps and Guest Tools. Check %%LOCALAPPDATA%%\VBoxGPU\Guest\desktop.log
+cd /d "%TEMP%"
+del "%helper%\Maintenance.exe" 2>nul
+rmdir "%helper%" 2>nul
+echo VBoxGPU maintenance failed. Check the package and close running applications.
 if /i not "%~1"=="--quiet" pause
 exit /b 1

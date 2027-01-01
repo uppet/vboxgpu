@@ -21,7 +21,7 @@ class TransactionTest {
         string old="previous contents";
         File.WriteAllText(dxgi,old);
         Profile p=Deploy.Inspect(exe,"",false);
-        Check(p.Architecture=="x86","PE detection");
+        Check(p.Architecture==(IntPtr.Size==8?"x64":"x86"),"PE detection");
         Reject(delegate{Deploy.Plan(p,Shared.Token(),false);},"unapproved original");
         Journal plan=Deploy.Plan(p,Shared.Token(),true);
         File.WriteAllText(dxgi,"updated");
@@ -33,23 +33,40 @@ class TransactionTest {
         File.WriteAllText(dxgi,"external update");
         Reject(Deploy.Restore,"do not overwrite external update");
         Check(File.ReadAllText(backup)==old && File.ReadAllText(dxgi)=="external update" &&
-              File.Exists(Deploy.JournalFile),"conflict preserves both copies and record");
+              File.Exists(Deploy.Record(plan.Id)),"conflict preserves both copies and record");
+        Check(Directory.GetFiles(dir).Length==3,"unaffected files restored");
+        string other=Path.Combine(Shared.Home,"independent");
+        Directory.CreateDirectory(other);
+        string exe2=Path.Combine(other,"Another.exe");
+        File.Copy(exe,exe2);
+        Profile q=Deploy.Inspect(exe2,"",false);
+        Deploy.Install(q,Deploy.Plan(q,Shared.Token(),true));
+        Deploy.Restore(exe2);
+        Check(Directory.GetFiles(other).Length==1 && File.Exists(Deploy.Record(plan.Id)),"isolated recovery");
         File.WriteAllBytes(dxgi,managed);
         File.Delete(dxgi); // interruption between removing the new file and restoring the old one
         Deploy.Restore();
         Deploy.Restore();
         Check(File.ReadAllText(dxgi)==old && Directory.GetFiles(dir).Length==2,"idempotent recovery");
         plan=Deploy.Plan(p,Shared.Token(),false);
-        Shared.Save(Deploy.JournalFile,plan);
+        Shared.Save(Path.Combine(Deploy.State,"pending.xml"),plan);
         string partial=Path.Combine(dir,".vg-"+plan.Id+"-dxgi.dll.bak");
         File.Move(dxgi,partial);
         File.WriteAllText(partial+".new","partial copy");
         Deploy.Restore();
         Check(File.ReadAllText(dxgi)==old && Directory.GetFiles(dir).Length==2,"interrupted install");
-        string lib=Path.Combine(Shared.Home,@"x86\dxgi.dll");
+        Directory.CreateDirectory(Deploy.Profiles);
+        string config=Path.Combine(Deploy.Profiles,p.Id+".xml");
+        Shared.Save(config,p);
+        File.Copy(config,config+".bak");
+        File.WriteAllText(config,"<invalid>");
+        File.WriteAllText(Path.Combine(Deploy.Profiles,"invalid.xml"),"<invalid>");
+        Check(Guest.List().Count==1 && Shared.Read<Profile>(config).Id==p.Id,"bad profile isolated and backup recovered");
+        Check(Deploy.Machine(typeof(TransactionTest).Assembly.Location,false)==(IntPtr.Size==8?"x64":"x86"),"AnyCPU");
+        string lib=Path.Combine(Shared.Home,p.Architecture,"dxgi.dll");
         File.AppendAllText(lib,"test");
         Reject(delegate{Deploy.Plan(p,Shared.Token(),true);},"modified package");
-        Check(!File.Exists(Deploy.JournalFile),"no pending rollback");
+        Check(Deploy.Pending().Length==0,"no pending rollback");
     }
 }
 #endif

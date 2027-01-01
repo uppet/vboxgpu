@@ -47,6 +47,65 @@ def package(folder, dest):
     print(dest, sha(dest))
 
 
+def test_install(binary, source, tmp):
+    package_dir = tmp / "upgrade"
+    shutil.copytree(source, package_dir)
+    dest = binary.parent / "Sandbox" / ("Manager" if source.name == "Host" else "Tools")
+
+    def run(action, expected):
+        result = subprocess.run([binary, action, package_dir, "--quiet"], timeout=25)
+        if result.returncode != expected:
+            raise RuntimeError(f"{action} exit={result.returncode}")
+
+    def snapshot():
+        return {p.relative_to(dest): sha(p) for p in dest.rglob("*") if p.is_file()}
+
+    run("install", 0)
+    initial = snapshot()
+    item = package_dir / "README.md"
+    old = item.read_bytes()
+    item.unlink()
+    run("install", 1)
+    item.write_bytes(old + b"changed")
+    run("install", 1)
+    if snapshot() != initial:
+        raise RuntimeError("Broken package modified the installation")
+    item.write_bytes(old)
+    (dest / "README.md").write_bytes(b"original")
+    (package_dir / "fail-after-swap").touch()
+    run("install", 1)
+    if (dest / "README.md").read_bytes() != b"original":
+        raise RuntimeError("Switch did not roll back")
+    (dest / "README.md").write_bytes(old)
+    (package_dir / "fail-after-swap").unlink()
+    run("install", 0)
+    run("remove", 0)
+    if dest.exists():
+        raise RuntimeError("Uninstall did not finish")
+    shutil.rmtree(package_dir)
+    print("PASS", source.name, "install, missing, corrupt, rollback, upgrade, uninstall")
+
+
+def test_uninstall_script(tmp):
+    # cmd.exe must finish reading the script before its own directory disappears.
+    # Use a stub to avoid targeting an installed copy on the build machine.
+    work = tmp / "script test"
+    work.mkdir()
+    (work / "test.cmd").write_text("@echo off\ncall Uninstall.cmd --quiet\nexit /b %errorlevel%\n")
+    for rc in (0, 1):
+        shutil.copyfile(HERE / "Uninstall.cmd", work / "Uninstall.cmd")
+        (work / "stub.cs").write_text(
+            'class Stub { static int Main(string[] a) { System.IO.File.Delete('
+            'System.IO.Path.Combine(a[1],"Uninstall.cmd")); return ' + str(rc) + '; } }')
+        fw = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319"
+        subprocess.run([fw / "csc.exe", "/nologo", "/out:Maintenance.exe", "stub.cs"],
+                       cwd=work, check=True)
+        result = subprocess.run([os.environ["ComSpec"], "/d", "/c", "test.cmd"], cwd=work, timeout=20)
+        if result.returncode != rc or (work / "Uninstall.cmd").exists():
+            raise RuntimeError("Uninstall exit status was lost")
+    print("PASS self-removing uninstall script return codes")
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--runtime", required=True, type=Path)
@@ -105,16 +164,33 @@ def main():
     subprocess.run([fw / "csc.exe", *options, "/platform:x64", *refs,
                     f"/out:{host / 'VBoxGPU.Host.exe'}", "Common.cs", "Windows.cs", "Host.cs"],
                    cwd=HERE, check=True)
+    for folder, compiler, flags in [(guest, net / "Framework/v3.5/csc.exe", ["Deploy.cs"]),
+                                    (host, fw / "csc.exe", ["/define:HOST", "/platform:x64"])]:
+        subprocess.run([compiler, *options, f"/out:{folder / 'Maintenance.exe'}",
+                        "Common.cs", "Installer.cs", *flags], cwd=HERE, check=True)
+        (folder / "Uninstall.cmd").write_text((HERE / "Uninstall.cmd").read_text("ascii"), encoding="ascii")
+        inventory = [f"{sha(p)} {p.relative_to(folder).as_posix()}\n"
+                     for p in sorted(folder.rglob("*")) if p.is_file()]
+        (folder / "files.sha256").write_bytes("".join(inventory).encode())
     with tempfile.TemporaryDirectory() as tmp:
+        test_uninstall_script(Path(tmp))
         test = Path(tmp) / "Test"
         shutil.copytree(guest, test)
         binary = test / "TransactionTest.exe"
         subprocess.run([fw / "csc.exe", "/nologo", "/codepage:65001", "/define:TRANSACTION_TEST",
-                        f"/out:{binary}", "Common.cs", "Deploy.cs", "TransactionTest.cs"],
+                        "/main:TransactionTest", f"/out:{binary}", "Common.cs", "Deploy.cs", "Guest.cs",
+                        "TransactionTest.cs"],
                        cwd=HERE, check=True)
         subprocess.run([binary], cwd=test, check=True)
+        for source, defines in [(guest, "INSTALL_TEST"), (host, "INSTALL_TEST,HOST")]:
+            subprocess.run([fw / "csc.exe", "/nologo", "/codepage:65001", f"/define:{defines}",
+                            f"/out:{binary}", "Common.cs", "Deploy.cs", "Installer.cs"],
+                           cwd=HERE, check=True)
+            test_install(binary, source, Path(tmp))
     package(host, out / "VBoxGPU-Desktop-P0.zip")
     package(guest, out / "VBoxGPU-Guest-P0.zip")
+    sums = "".join(f"{sha(p)}  {p.name}\n" for p in sorted(out.glob("VBoxGPU-*-P0.zip")))
+    (out / "SHA256SUMS.txt").write_bytes(sums.encode("ascii"))
 
 
 if __name__ == "__main__":
