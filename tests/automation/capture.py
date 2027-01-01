@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-CAPTURE_TOOL = Path(r"S:\bld\vboxgpu\build\tools\capture_helper\Debug\capture_helper.exe")
+CAPTURE_TOOL = Path(__file__).resolve().parents[2] / "build/tools/capture_helper/Debug/capture_helper.exe"
 
 # ---------------------------------------------------------------------------
 # Capture
@@ -140,33 +140,6 @@ def wait_for_nonblack(title_substr: str,
             pass
         time.sleep(poll_interval)
     raise TimeoutError(f"wait_for_nonblack: '{title_substr}' still black after {timeout}s")
-
-
-def capture_host_frame(timeout: float = 3.0) -> Image.Image:
-    """Request a screenshot from the host server via flag-file signaling.
-
-    Creates dbg_capture_request, waits for host to write dbg_latest.bmp,
-    returns it as a PIL Image. Raises RuntimeError on timeout.
-    """
-    req = Path(r"S:\bld\vboxgpu\dbg_capture_request")
-    out = Path(r"S:\bld\vboxgpu\dbg_latest.bmp")
-
-    out.unlink(missing_ok=True)   # remove stale
-    req.touch()                   # signal host
-
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        # Host deletes req and writes out atomically
-        if not req.exists() and out.exists():
-            try:
-                img = Image.open(str(out)).copy()
-                return img
-            except Exception:
-                pass
-        time.sleep(0.05)
-
-    req.unlink(missing_ok=True)
-    raise RuntimeError(f"capture_host_frame: no response from host within {timeout}s")
 
 
 def wait_for_stable_frame(title_substr: str,

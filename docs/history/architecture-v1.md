@@ -1,3 +1,5 @@
+> 历史记录。环境、目标与进度以成文时为准。请参考[当前计划](../../ROADMAP.md)。
+
 # VBox GPU Bridge — 完整项目方案
 
 ## 为 VirtualBox Win7 虚拟机提供 DX11 级别 3D 加速

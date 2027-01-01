@@ -1,8 +1,8 @@
 """
-task_yynyyy.py — 视觉感知版 SortTheCourt 游玩任务
+sort_sequence.py — 视觉感知版 SortTheCourt 游玩任务
 流程：
   1. 启动 host_server + 游戏
-  2. 等待主菜单（读取 host BMP 确认画面非黑）
+  2. 等待主菜单（捕获游戏窗口 确认画面非黑）
   3. 点击 Continue 进入游戏
   4. 对五次提问分别按键盘 Y/N（游戏 UI 右上角 Y/N 提示 = 键盘输入）
   5. 每次答完按 SPACE 推进到下一位访客
@@ -15,16 +15,16 @@ import time, sys, os
 import win32con
 sys.path.insert(0, os.path.dirname(__file__))
 
-from capture import capture_host_frame, is_black
+from capture import capture_window, is_black
 from input import find_hwnd, click_at, press_escape, press_key, focus_window
 from process import HostServer, GuestProcess
 from pathlib import Path
 from PIL import Image
 import numpy as np
 
-GAME_EXE     = Path(r"S:\bld\vboxgpu\tests\SortTheCourt\SortTheCourt.exe")
+GAME_EXE     = Path(__file__).resolve().parents[2] / "tests/SortTheCourt/SortTheCourt.exe"
 TITLE_SUBSTR = "Sort the Court"
-OUT_DIR      = Path(r"S:\bld\vboxgpu\automation_out")
+OUT_DIR      = Path(__file__).resolve().parents[2] / "automation_out"
 
 CONTINUE_POS = (0.50, 0.32)   # Continue 按钮中心
 
@@ -37,11 +37,11 @@ def log(msg):
     print(f"[Task] {msg}", flush=True)
 
 def snap(tag: str) -> Path:
-    """截取 host 当前帧，保存为 PNG，返回路径。"""
+    """截取 游戏窗口当前帧，保存为 PNG，返回路径。"""
     OUT_DIR.mkdir(exist_ok=True)
     dst = OUT_DIR / f"snap_{tag}.png"
     try:
-        img = capture_host_frame(timeout=4.0)
+        img = capture_window(TITLE_SUBSTR)
         img.save(str(dst))
         arr = np.array(img)
         log(f"snap [{tag}] saved → {dst.name}  mean={arr.mean():.1f}")

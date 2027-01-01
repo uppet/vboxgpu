@@ -65,7 +65,7 @@ for row in range(6):
         cols.append(f"({px[off+2]:3d},{px[off+1]:3d},{px[off]:3d})")
     print(f"  y={sy:4d}: {' '.join(cols)}")
 
-out = sys.argv[1] if len(sys.argv) > 1 else r"S:\bld\vboxgpu\client_snap.bmp"
+out = sys.argv[1] if len(sys.argv) > 1 else "client_snap.bmp"
 with open(out, "wb") as f:
     fh = bytearray(14); fh[0]=66; fh[1]=77
     struct.pack_into('<I',fh,2,14+40+w*h*4); struct.pack_into('<I',fh,10,54)

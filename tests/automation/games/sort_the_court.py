@@ -27,9 +27,9 @@ from input import find_hwnd, focus_window, click_at, press_space, press_enter
 from process import HostServer, GuestProcess
 from PIL import Image
 
-GAME_EXE      = Path(r"S:\bld\vboxgpu\tests\SortTheCourt\SortTheCourt.exe")
+GAME_EXE      = Path(__file__).resolve().parents[3] / "tests/SortTheCourt/SortTheCourt.exe"
 TITLE_SUBSTR  = "Sort the Court"  # game window — used for interaction and WGC capture
-HOST_DBG_BMP  = Path(r"S:\bld\vboxgpu\dbg_frame5.bmp")   # host server built-in screenshot
+
 
 # Approximate relative positions in the game window (0.0-1.0)
 # The Yes (heart) button is on the left, No (X) is on the right
@@ -56,12 +56,6 @@ def run(rounds: int = 5, verbose: bool = True) -> dict:
     def log(msg):
         if verbose:
             print(f"[SortTheCourt] {msg}")
-
-    # Remove stale host screenshot so we can detect a fresh write later
-    try:
-        HOST_DBG_BMP.unlink(missing_ok=True)
-    except Exception:
-        pass
 
     with HostServer() as host:
         log("host_server started")
@@ -92,21 +86,6 @@ def run(rounds: int = 5, verbose: bool = True) -> dict:
             # SortTheCourt: Unity logo ~3s, title screen appears and waits for input.
             log("waiting for menu to appear (15s)...")
             time.sleep(15.0)
-
-            # Confirm host rendering via built-in dbg_frame5.bmp (written at frame 5)
-            # Delete stale file first so we can detect a fresh write.
-            try:
-                if HOST_DBG_BMP.exists():
-                    host_bmp = Image.open(str(HOST_DBG_BMP)).copy()
-                    if not is_black(host_bmp):
-                        result["screenshots"].append(host_bmp)
-                        log("host render confirmed via dbg_frame5.bmp")
-                    else:
-                        log("host dbg_frame5.bmp is black — rendering may not have started")
-                else:
-                    log("host dbg_frame5.bmp not found — skipping host render check")
-            except Exception as e:
-                log(f"host bmp read warning: {e}")
 
             # 4. Skip any remaining splash and start the game
             log("clicking through to game start...")

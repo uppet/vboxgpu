@@ -24,7 +24,7 @@ def cmd_sort_the_court(args):
     print(f"Error         : {result['error']}")
 
     # Save screenshots for inspection
-    out_dir = Path(r"S:\bld\vboxgpu\automation_out")
+    out_dir = Path(__file__).resolve().parents[2] / "automation_out"
     out_dir.mkdir(exist_ok=True)
     for i, img in enumerate(result["screenshots"]):
         p = out_dir / f"sc_frame_{i:02d}.png"

@@ -8,6 +8,8 @@
 
 > 这是未签名的实验版本，适合在自己信任的本机虚拟机上试用。首次使用建议先做虚拟机快照。一次连接一台虚拟机，运行一个加速程序。请避开带反作弊、进程保护或必须以管理员身份运行的程序。
 
+下方步骤适用于已发布的 P0。当前源码中的维护版另有[恢复、卸载和重装说明](docs/desktop/acceptance.md)，请按自己下载的版本操作。
+
 ## 开始前，分清两个桌面
 
 | 在哪里操作 | 需要准备什么 |
@@ -72,7 +74,9 @@
 | 拒绝访问或提示文件占用 | 使用当前用户可写的本地应用目录，关闭同目录程序。不要手动替换系统目录中的 DLL |
 | 仍然失败 | 两端都可点 **打开日志**。提交问题时附上应用版本、显卡、VirtualBox 版本、报错文字和 Fast 是否开启。分享日志前请隐去个人路径 |
 
-更多说明见 [恢复、升级、卸载与日志位置](desktop/README.md#恢复与升级)。
+[已发布 P0 的恢复与卸载](https://github.com/uppet/vboxgpu/blob/desktop-p0/desktop/README.md#恢复与升级) · [当前源码的恢复与卸载](desktop/README.md#恢复与升级)
+
+**Heaven 提示**　请保留原安装目录结构、bin 旁的 data 目录和程序自己的配置文件。选择 bin 内的 Heaven.exe 后工具会填入 DX11 参数。出现文件系统初始化错误时先检查完整安装和工作目录。
 
 ## 实测范围
 
@@ -89,6 +93,6 @@
 
 来宾内的 DXVK 把 D3D11 调用转换成 Vulkan 命令，VBoxGPU 将命令传给宿主机的显卡执行。Fast 将画面直接显示在虚拟机窗口的对应位置。失焦、遮挡或无法精确对齐时，工具可切回压缩画面回传。加速范围限于选中的应用，无法替代原生 Win7 显卡驱动的兼容性测试。
 
-[渲染架构和编译](docs/development.md) · [桌面工具打包与测试](desktop/README.md#开发与回归) · [Win7 回归测试](tests/p0/README.md) · [TAS 与录制](tests/p0/uklab/TAS.md)
+[当前计划](ROADMAP.md) · [自动化入口](docs/automation_framework.md) · [渲染架构和编译](docs/development.md) · [桌面工具打包与测试](desktop/README.md#开发与回归) · [Win7 回归测试](tests/p0/README.md) · [TAS 与录制](tests/p0/uklab/TAS.md)
 
 VBoxGPU 使用 [GPLv3](LICENSE)。[第三方组件说明](desktop/NOTICE.md)

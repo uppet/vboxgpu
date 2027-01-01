@@ -75,7 +75,7 @@ for sy in range(0, h, h//4):
         row.append(f"({px[off]},{px[off+1]},{px[off+2]})")
     print(f"  y={sy}: {' '.join(row)}")
 
-out = sys.argv[1] if len(sys.argv) > 1 else r"S:\bld\vboxgpu\window_capture.bmp"
+out = sys.argv[1] if len(sys.argv) > 1 else "window_capture.bmp"
 with open(out, "wb") as f:
     fh = bytearray(14); fh[0]=66; fh[1]=77
     struct.pack_into('<I',fh,2,14+40+w*h*4); struct.pack_into('<I',fh,10,54)

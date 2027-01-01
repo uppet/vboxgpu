@@ -13,7 +13,10 @@
 
 - `desktop/Host.cs` 和 `desktop/Windows.cs` 负责识别虚拟机、连接共享目录、管理鼠标集成和渲染器子进程。
 - `desktop/Guest.cs` 和 `desktop/Deploy.cs` 管理每个应用的配置、快捷方式、图形组件临时部署和异常恢复。
+- `desktop/Installer.cs` 负责暂存校验、目录切换、回滚及卸载。目录无清单或检测到额外文件时会保留旧副本。应用配置与日志独立于安装目录。
 - `desktop/build.py` 校验已构建的 Fast 快照，编译桌面工具并运行事务测试。它需要项目以外的依赖及配套运行库，详见[打包说明](../desktop/README.md#开发与回归)。
+
+[本机截图、游戏和故障测试](automation_framework.md) · [当前计划与历史方案](../ROADMAP.md)
 
 ## 项目结构
 

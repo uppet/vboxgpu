@@ -6,9 +6,9 @@ from capture import capture_window
 from pathlib import Path
 import numpy as np
 
-GAME_EXE = Path(r"S:\bld\vboxgpu\tests\UltraKill\ULTRAKILL.exe")
+GAME_EXE = Path(__file__).resolve().parents[2] / "tests/UltraKill/ULTRAKILL.exe"
 GAME_DIR = GAME_EXE.parent
-OUT_DIR  = Path(r"S:\bld\vboxgpu\automation_out\verify_dxvk_native")
+OUT_DIR  = Path(__file__).resolve().parents[2] / "automation_out/verify_dxvk_native"
 
 def log(msg): print(f"[NATIVE] {msg}", flush=True)
 
