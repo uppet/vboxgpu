@@ -1,3 +1,4 @@
+#include "../../common/bridge_video.h"
 #include "vn_decoder.h"
 #include "../../common/venus/vn_gen_decode.h"
 #include "win_capture.h"
@@ -155,6 +156,8 @@ void VnDecoder::recycleFence(VkFence f) {
 bool VnDecoder::execute(const uint8_t* data, size_t size) {
     pendingPresents_.clear();
     pendingBdaResults_.clear();
+    submittedDownloads.clear();
+    downloadPackets.clear();
     allocation_ = {};
     VnStreamReader reader(data, size);
     // Per-batch profiling: count commands and time by type
@@ -228,6 +231,7 @@ bool VnDecoder::execute(const uint8_t* data, size_t size) {
     // Flush any remaining collected CBs (those with no signal semaphore / fence
     // that were collected for batch ordering but never triggered by sync).
     flushPendingSubmits(VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE);
+    if (!submittedDownloads.empty() && !finishDownloads()) return false;
     // Now flush deferred Presents so the GPU work is done before presenting.
     RT_LOG(currentSeqId_, "T4", "decode done, flushing presents");
     flushPendingPresents();
@@ -350,6 +354,7 @@ void VnDecoder::dispatch(uint32_t cmdType, VnStreamReader& reader, uint32_t cmdS
     case VN_CMD_vkCmdCopyImage:           handleCmdCopyImage(reader); break;
     case VN_CMD_vkCmdBlitImage:           handleCmdBlitImage(reader); break;
     case VN_CMD_vkCmdResolveImage:        handleCmdResolveImage(reader); break;
+    case VN_CMD_BRIDGE_CopyImageToBuffer: downloadCommand(reader, cmdSize); break;
     case VN_CMD_vkCmdCopyBufferToImage:   handleCmdCopyBufferToImage(reader); break;
     case VN_CMD_BRIDGE_CopyBufToImgInline: handleCopyBufToImgInline(reader); break;
     case VN_CMD_vkCmdUpdateBuffer:        handleCmdUpdateBuffer(reader); break;
@@ -657,8 +662,14 @@ void VnDecoder::handleCreateImage(VnStreamReader& r, uint32_t cmdSize) {
         return;
     }
     store(images_, imageId, image);
+    if(getenv("VBOXGPU_VIDEO") && ci.imageType==VK_IMAGE_TYPE_2D && ci.samples==1 &&
+       mipLevels==1 && ci.tiling==VK_IMAGE_TILING_OPTIMAL && d==1)
+        freshImages[imageId]=ci;
     imageFormats_[imageId] = static_cast<VkFormat>(format);
     imageSizes_[imageId] = {w, h};
+    if ((ci.format==VK_FORMAT_G8_B8R8_2PLANE_420_UNORM || ci.format==VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16)
+        && ci.imageType==VK_IMAGE_TYPE_2D && ci.mipLevels==1 && (usage&VK_IMAGE_USAGE_TRANSFER_DST_BIT))
+        videoImages[imageId]={arrayLayers,false};
     imageLayouts_[imageId] = VK_IMAGE_LAYOUT_UNDEFINED; // newly created image starts in UNDEFINED
 }
 
@@ -772,6 +783,7 @@ void VnDecoder::handleBindImageMemory(VnStreamReader& r) {
         recordVkError(vr, "BindImageMemory");
         error_ = true; // never record a clear or draw using an unbound image
     }
+    if(vr==VK_SUCCESS && videoImages.count(imageId)) videoImages.at(imageId).bound=true;
     static int bindImageLog = 0;
     if (bindImageLog < 500 || vr != VK_SUCCESS) {
         fprintf(stderr, "[Decoder] BindImageMemory: img=%llu mem=%llu off=%llu reqSize=%llu reqAlign=%llu result=%d\n",
@@ -782,10 +794,25 @@ void VnDecoder::handleBindImageMemory(VnStreamReader& r) {
     }
 }
 
+// Only track the last write in each submitted command buffer. The player
+// reuses a small ring of shared textures even when no new handle is opened.
+void VnDecoder::traceAccess(const char* action,uint64_t id,bool view){
+    if(!traceShares || traceCount>=256 || !id)return;
+    if(view){
+        auto it=sharedViews.find(id & ~(1ull<<63));
+        if(it==sharedViews.end())return;
+        id=it->second;
+    }
+    if(!externalOwners.count(id))return;
+    ++traceCount;
+    fprintf(stderr,"[Share] %s img=%llu present=%u\n",action,id,frameCounter_);
+}
+
 void VnDecoder::handleCreateImageView(VnStreamReader& r) {
     VnDecode_vkCreateImageView a;
     vn_decode_vkCreateImageView(&r, &a);
 
+    freshImages.erase(a.pCreateInfo_image);
     VkImage img = lookup(images_, a.pCreateInfo_image);
     if (!img) {
         fprintf(stderr, "[Decoder] CreateImageView: SKIP id=%llu img=%llu NOT FOUND\n",
@@ -819,6 +846,10 @@ void VnDecoder::handleCreateImageView(VnStreamReader& r) {
             (int)vr, (void*)view);
     if (vr != VK_SUCCESS) return;
     store(imageViews_, a.pView, view);
+    if (scopedSwapImages && (a.pCreateInfo_image & 0xfff00000ull) == 0xfff00000ull)
+        swapViewImages[a.pView] = a.pCreateInfo_image;
+    if((traceShares && traceCount<256) && externalOwners.count(a.pCreateInfo_image))
+        sharedViews[a.pView]=a.pCreateInfo_image;
 }
 
 void VnDecoder::handleCreateSampler(VnStreamReader& r) {
@@ -950,6 +981,7 @@ void VnDecoder::handleUpdateDescriptorSets(VnStreamReader& r) {
             uint32_t imgLayout = r.readU32();
             uint64_t bufId = r.readU64(), bufOff = r.readU64(), bufRange = r.readU64();
             allImageInfos[i][j].sampler = lookup(samplers_, samId);
+            if(traceShares)traceAccess("descriptor",ivId);
             allImageInfos[i][j].imageView = lookup(imageViews_, ivId);
             allImageInfos[i][j].imageLayout = static_cast<VkImageLayout>(imgLayout);
             allBufferInfos[i][j].buffer = lookup(buffers_, bufId);
@@ -1084,6 +1116,7 @@ void VnDecoder::handleCmdPushDescriptorSet(VnStreamReader& r) {
             uint64_t bufOff = r.readU64();
             uint64_t bufRange = r.readU64();
             allImageInfos[i][j].sampler = lookup(samplers_, samId);
+            if(traceShares)traceAccess("descriptor",ivId);
             allImageInfos[i][j].imageView = lookup(imageViews_, ivId);
             allImageInfos[i][j].imageLayout = static_cast<VkImageLayout>(imgLayout);
             allBufferInfos[i][j].buffer = lookup(buffers_, bufId);
@@ -1133,6 +1166,7 @@ void VnDecoder::handleCreateBuffer(VnStreamReader& r) {
     uint64_t guestId = a.pBuffer;
 
     bufferUsageFlags_[guestId] = usage;
+    downloadBufferSizes[guestId] = size;
 
     VkBufferCreateInfo ci{};
     ci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -1260,6 +1294,7 @@ void VnDecoder::handleDestroyBuffer(VnStreamReader& r) {
     if (obj) {
         buffers_.erase(objId);
         bufferUsageFlags_.erase(objId);
+        downloadBufferSizes.erase(objId);
         bufferBindings_.erase(objId);
         pendingDestroys_.push_back([this, obj]() { vkDestroyBuffer(device_, obj, nullptr); });
     }
@@ -1273,6 +1308,7 @@ void VnDecoder::handleDestroyImage(VnStreamReader& r) {
         images_.erase(objId);
         imageFormats_.erase(objId);
         imageSizes_.erase(objId);
+        videoImages.erase(objId);
         imageLayouts_.erase(objId);
         return;
     }
@@ -1281,11 +1317,25 @@ void VnDecoder::handleDestroyImage(VnStreamReader& r) {
         images_.erase(objId);
         imageFormats_.erase(objId);
         imageSizes_.erase(objId);
+        videoImages.erase(objId);
         imageLayouts_.erase(objId);
-        pendingDestroys_.push_back([this, obj]() { vkDestroyImage(device_, obj, nullptr); });
+        freshImages.erase(objId);
+        std::shared_ptr<void> external;
+        auto it=externalOwners.find(objId);
+        if(it!=externalOwners.end()){ external=std::move(it->second);externalOwners.erase(it); }
+        pendingDestroys_.push_back([this, obj,external]() { vkDestroyImage(device_, obj, nullptr); });
     }
 }
-IMPL_DESTROY(handleDestroyImageView,           VkImageView,           vkDestroyImageView,           imageViews_)
+void VnDecoder::handleDestroyImageView(VnStreamReader& r){
+    r.readU64();
+    auto id=r.readU64();
+    auto view=lookup(imageViews_,id);
+    if(!view)return;
+    imageViews_.erase(id);
+    sharedViews.erase(id);
+    swapViewImages.erase(id);
+    pendingDestroys_.push_back([this,view](){vkDestroyImageView(device_,view,nullptr);});
+}
 IMPL_DESTROY(handleDestroyShaderModule,        VkShaderModule,        vkDestroyShaderModule,        shaderModules_)
 IMPL_DESTROY(handleDestroyPipeline,            VkPipeline,            vkDestroyPipeline,            pipelines_)
 IMPL_DESTROY(handleDestroyPipelineLayout,      VkPipelineLayout,      vkDestroyPipelineLayout,      pipelineLayouts_)
@@ -1459,7 +1509,7 @@ void VnDecoder::handleCmdPipelineBarrier(VnStreamReader& r) {
                     aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
             }
         }
-        if (!barriers[i].image && (imgId & 0xFFF00000ull) == 0xFFF00000ull) {
+        if (!scopedSwapImages && !barriers[i].image && (imgId & 0xFFF00000ull) == 0xFFF00000ull) {
             HostSwapchain* sc = getFirstSwapchain();
             uint32_t swapchainIndex = static_cast<uint32_t>(imgId - 0xFFF00000ull);
             if (sc && swapchainIndex < sc->images.size()) {
@@ -2066,6 +2116,7 @@ void VnDecoder::handleAllocateCommandBuffers(VnStreamReader& r) {
 
 void VnDecoder::handleBeginCommandBuffer(VnStreamReader& r) {
     uint64_t cbId = r.readU64();
+    cbDownloads.erase(cbId);
     VkCommandBuffer cb = lookup(commandBuffers_, cbId);
 #ifdef VBOXGPU_VERBOSE
     fprintf(stderr, "[Decoder] BeginCmdBuf: cbId=0x%llx -> cb=%p (map size=%zu)\n",
@@ -2185,6 +2236,7 @@ void VnDecoder::handleCmdBeginRendering(VnStreamReader& r) {
     uint32_t storeOp = r.readU32();
     float cr = r.readF32(), cg = r.readF32(), cb_ = r.readF32(), ca = r.readF32();
     uint64_t imageViewId = r.readU64(); // 0 = swapchain, nonzero = specific view
+    traceAccess("color-target",imageViewId);
 
     // Depth attachment (appended field — check remaining for backward compat)
     uint32_t hasDepth = 0;
@@ -2229,7 +2281,13 @@ void VnDecoder::handleCmdBeginRendering(VnStreamReader& r) {
     // An explicit swapchain image view may be sRGB even if the image is UNORM.
     bool tagged = (imageViewId >> 63) != 0;
     if (imageViewId) targetView = lookup(imageViews_, imageViewId & ~(1ull << 63));
-    if ((!imageViewId || tagged) && sc && !sc->imageViews.empty()) {
+    if (tagged && scopedSwapImages) {
+        auto imageId = lookup(swapViewImages, imageViewId & ~(1ull << 63));
+        sc = getSwapchain(imageId >> 32);
+        targetImage = lookup(images_, imageId);
+        if (!targetView || !targetImage || !sc) { error_ = true; return; }
+        isSwapchain = true;
+    } else if ((!imageViewId || tagged) && sc && !sc->imageViews.empty()) {
         if (!targetView) targetView = sc->imageViews[sc->currentImageIndex];
         targetImage = sc->images[sc->currentImageIndex];
         isSwapchain = true;
@@ -2374,13 +2432,20 @@ void VnDecoder::handleCmdBeginRenderingMRT(VnStreamReader& r) {
     VkImage swapImg = VK_NULL_HANDLE;
     for (uint32_t i = 0; i < colorCount; i++) {
         uint64_t viewId = r.readU64();
+        traceAccess("color-target",viewId);
         uint32_t loadOp = r.readU32(), storeOp = r.readU32();
         float cr = r.readF32(), cg = r.readF32(), ccb = r.readF32(), ca = r.readF32();
 
         VkImageView view = VK_NULL_HANDLE;
         if (viewId != UINT64_MAX) {
             if (viewId) view = lookup(imageViews_, viewId & ~(1ull << 63));
-            if ((!viewId || (viewId >> 63)) && sc && !sc->imageViews.empty()) {
+            if ((viewId >> 63) && scopedSwapImages) {
+                auto imageId = lookup(swapViewImages, viewId & ~(1ull << 63));
+                sc = getSwapchain(imageId >> 32);
+                swapImg = lookup(images_, imageId);
+                if (!view || !swapImg || !sc) { error_ = true; return; }
+                isSwapchain = true;
+            } else if ((!viewId || (viewId >> 63)) && sc && !sc->imageViews.empty()) {
                 if (!view) view = sc->imageViews[sc->currentImageIndex];
                 swapImg = sc->images[sc->currentImageIndex];
                 isSwapchain = true;
@@ -2748,6 +2813,8 @@ void VnDecoder::handleCmdCopyImage(VnStreamReader& r) {
     uint64_t dstImgId = r.readU64();
     uint32_t dstLayout = r.readU32();
     uint32_t regionCount = r.readU32();
+    traceAccess("copy-src",srcImgId,false);
+    traceAccess("copy-dst",dstImgId,false);
     std::vector<VkImageCopy> regions(regionCount);
     for (uint32_t i = 0; i < regionCount; i++) {
         regions[i].srcSubresource.aspectMask = r.readU32();
@@ -2937,6 +3004,97 @@ bool VnDecoder::ensureCopyStagingBuf(UploadArena& arena, VkDeviceSize needed) {
         return false;
     }
     buf.capacity = cap;
+    return true;
+}
+
+// ANGLE staging readback. Start with one color layer of a 2D image.
+void VnDecoder::downloadCommand(VnStreamReader& r, uint32_t cmdSize) {
+    if ((cmdSize != 72 && cmdSize != 76) || r.remaining() < cmdSize-8) { error_=true; return; }
+    auto c=r.readU64(), src=r.readU64(), dst=r.readU64();
+    auto layout=VkImageLayout(r.readU32());
+    VkBufferImageCopy region{};
+    region.bufferOffset=r.readU64();
+    region.bufferRowLength=r.readU32();
+    region.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,r.readU32(),r.readU32(),1};
+    region.imageOffset={r.readI32(),r.readI32(),0};
+    region.imageExtent={r.readU32(),r.readU32(),1};
+    if(cmdSize==76) region.imageSubresource.aspectMask=r.readU32();
+    auto cb=lookup(commandBuffers_,c);
+    auto img=lookup(images_,src);
+    auto buf=lookup(buffers_,dst);
+    auto binding=bufferBindings_.find(dst);
+    auto extent=imageSizes_.find(src);
+    auto fmt=imageFormats_.find(src);
+    uint32_t w=region.imageExtent.width, h=region.imageExtent.height;
+    uint32_t row=region.bufferRowLength ? region.bufferRowLength : w;
+    if (!cb || !img || !buf || binding==bufferBindings_.end() || fmt==imageFormats_.end() ||
+        extent==imageSizes_.end() || !w || !h || w>16384 || h>16384 || row<w || row>65536 ||
+        region.imageOffset.x<0 || region.imageOffset.y<0 ||
+        uint64_t(region.imageOffset.x)+w>extent->second.width ||
+        uint64_t(region.imageOffset.y)+h>extent->second.height ||
+        (layout!=VK_IMAGE_LAYOUT_GENERAL && layout!=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)) {
+        error_=true; return;
+    }
+    auto f=fmt->second;
+    unsigned bpp = (f>=VK_FORMAT_R8G8B8A8_UNORM && f<=VK_FORMAT_B8G8R8A8_SRGB) ? 4 :
+                   (f>=VK_FORMAT_R8_UNORM && f<=VK_FORMAT_R8_SRGB) ? 1 :
+                   (f>=VK_FORMAT_R8G8_UNORM && f<=VK_FORMAT_R8G8_SRGB) ? 2 :
+                   f==VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 0;
+    if(cmdSize==76){
+        auto asp=region.imageSubresource.aspectMask;
+        auto v=videoImages.find(src);
+        unsigned uv=asp==VK_IMAGE_ASPECT_PLANE_1_BIT;
+        if(v==videoImages.end() || !v->second.bound || (!uv && asp!=VK_IMAGE_ASPECT_PLANE_0_BIT) ||
+            region.imageSubresource.baseArrayLayer>=v->second.layers || region.imageSubresource.mipLevel ||
+            uint64_t(region.imageOffset.x)+w>(extent->second.width>>uv) ||
+            uint64_t(region.imageOffset.y)+h>(extent->second.height>>uv)){error_=true;return;}
+        bpp=(f==VK_FORMAT_G8_B8R8_2PLANE_420_UNORM?1u:2u)<<uv;
+    }
+    uint64_t span=(uint64_t(row)*(h-1)+w)*bpp;
+    auto size=downloadBufferSizes.at(dst);
+    if (!bpp || w*uint64_t(h)*bpp>(cmdSize==76?20:12)*1024u*1024u || region.bufferOffset>size ||
+        span>size-region.bufferOffset || cbDownloads[c].size()>=256) {
+        fprintf(stderr,"[Download] unsupported format=%u or extent=%ux%u\n",f,w,h);
+        error_=true; return;
+    }
+    auto b=binding->second;
+    auto m=memoryInfo_.find(b.memoryId);
+    if (m==memoryInfo_.end() || b.memoryOffset>m->second.size ||
+        size>m->second.size-b.memoryOffset) { error_=true; return; }
+    vkCmdCopyImageToBuffer(cb,img,layout,buf,1,&region);
+    cbDownloads[c].push_back({BridgeDownload::tag,w*bpp,row*bpp,h,b.memoryId,b.memoryOffset+region.bufferOffset});
+}
+
+#include <lz4.h>
+bool VnDecoder::finishDownloads() {
+    if (vkQueueWaitIdle(graphicsQueue_) != VK_SUCCESS) return false;
+    VkPhysicalDeviceMemoryProperties props;
+    vkGetPhysicalDeviceMemoryProperties(physDevice_,&props);
+    std::vector<uint8_t> packed;
+    size_t total=0;
+    for (auto d : submittedDownloads) {
+        auto m=memoryInfo_.find(d.memory);
+        if (m==memoryInfo_.end()) return false;
+        auto flags=props.memoryTypes[m->second.type].propertyFlags;
+        if (!(flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) continue;
+        if (!(flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) return false;
+        auto &base=persistentMaps_[d.memory];
+        if (!base && vkMapMemory(device_,lookup(deviceMemories_,d.memory),0,VK_WHOLE_SIZE,0,&base)!=VK_SUCCESS) return false;
+        int bytes=int(d.widthBytes*d.height);
+        if ((total+=bytes)>64*1024*1024) return false;
+        auto data=static_cast<const uint8_t*>(base)+d.offset;
+        if (d.pitch!=d.widthBytes) {
+            packed.resize(bytes);
+            for (uint32_t y=0;y<d.height;y++)
+                memcpy(packed.data()+y*d.widthBytes,data+size_t(y)*d.pitch,d.widthBytes);
+            data=packed.data();
+        }
+        auto& pkt=downloadPackets.emplace_back(sizeof(d)+LZ4_compressBound(bytes));
+        memcpy(pkt.data(),&d,sizeof(d));
+        int n=LZ4_compress_fast((const char*)data,(char*)pkt.data()+sizeof(d),bytes,LZ4_compressBound(bytes),4);
+        if (n<=0) return false;
+        pkt.resize(sizeof(d)+n);
+    }
     return true;
 }
 
@@ -3242,6 +3400,9 @@ void VnDecoder::handleQueueSubmit(VnStreamReader& r, uint32_t cmdSize) {
 
     uint64_t waitValue = cmdSize == 64 ? r.readU64() : 0;
     uint64_t signalValue = cmdSize == 64 ? r.readU64() : 0;
+    auto dl = cbDownloads.find(cbId);
+    if (dl != cbDownloads.end())
+        submittedDownloads.insert(submittedDownloads.end(),dl->second.begin(),dl->second.end());
     // Semaphore signal tracking: mark sigSem as pending-signal so future waitSem can proceed.
     if (signalSemId != 0)
         semPendingSignal_.insert(signalSemId);
@@ -3418,7 +3579,7 @@ void VnDecoder::handleBridgeCreateSwapchain(VnStreamReader& r) {
 
         // Sentinel registration — DXVK uses these IDs to refer to swapchain
         // images in subsequent commands (CreateImageView, descriptor binding).
-        store(images_, 0xFFF00000ull + i, sc.images[i]);
+        store(images_, vdv::swapImage(scopedSwapImages ? scId : 0, i), sc.images[i]);
 
         // Default imageView (the one host uses internally when BeginRendering
         // sees view-id 0, see lookup-with-fallback paths).
@@ -3585,9 +3746,12 @@ void VnDecoder::handleBridgeDestroySwapchain(VnStreamReader& r) {
             vkDestroyImageView(device_, sc.imageViews[i], nullptr);
     }
 
-    // STEP 5: remove sentinel image entries (0xFFF00000+i).
-    for (size_t i = 0; i < sc.images.size(); i++)
-        images_.erase(0xFFF00000ull + i);
+    // STEP 5: remove only this chain's sentinel image entries.
+    for (uint32_t i = 0; i < sc.images.size(); i++) {
+        const auto imageId = vdv::swapImage(scopedSwapImages ? scId : 0, i);
+        images_.erase(imageId);
+        imageLayouts_.erase(imageId);
+    }
 
     for (auto it = cbIsSwapchain_.begin(); it != cbIsSwapchain_.end();) {
         if (it->second) it = cbIsSwapchain_.erase(it);
@@ -3621,10 +3785,7 @@ void VnDecoder::handleBridgeAcquireNextImage(VnStreamReader& r) {
     auto it = swapchains_.find(scId);
     if (it == swapchains_.end()) { error_ = true; return; }
 
-    // (Scheme X) Internal ring rotation — no real vkAcquireNextImageKHR.
-    // ICD never actually sends this Bridge command (dead code path in the
-    // wire protocol — ICD's icd_vkAcquireNextImageKHR is fully local), but
-    // keep the handler in sync with the offscreen RT pool design.
+    // Hidden windows advance their offscreen ring without presenting.
     if (!it->second.images.empty()) {
         it->second.currentImageIndex =
             (it->second.currentImageIndex + 1) % (uint32_t)it->second.images.size();
@@ -3827,9 +3988,9 @@ void VnDecoder::completeReadback() {
 #endif
 }
 
-void VnDecoder::flushPendingDestroys() {
+void VnDecoder::flushPendingDestroys(bool drain) {
     if (pendingDestroys_.empty()) return;
-    vkDeviceWaitIdle(device_);
+    if(!drain)vkDeviceWaitIdle(device_);
     for (auto& fn : pendingDestroys_) fn();
     pendingDestroys_.clear();
 }
@@ -3845,7 +4006,7 @@ void VnDecoder::cleanup() {
     shutdownWriteMemoryPool();
     releasePipelineCache();
     vkDeviceWaitIdle(device_);
-    flushPendingDestroys();
+    flushPendingDestroys(true);
     if (lastBatchFence_) vkDestroyFence(device_, lastBatchFence_, nullptr);
     lastBatchFence_ = VK_NULL_HANDLE;
     while (!submittedFences_.empty()) {
@@ -3893,6 +4054,8 @@ void VnDecoder::cleanup() {
         if ((id & 0xFFF00000ull) == 0xFFF00000ull) continue; // swapchain images — owned by swapchain
         vkDestroyImage(device_, img, nullptr);
     }
+    externalOwners.clear();
+    freshImages.clear();
     // A guest can disconnect without sending DestroyBuffer for every handle.
     for (auto& [id, buffer] : buffers_) vkDestroyBuffer(device_, buffer, nullptr);
     buffers_.clear();

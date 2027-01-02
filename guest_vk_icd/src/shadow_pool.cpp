@@ -35,13 +35,6 @@ bool ShadowPool::init(uint64_t poolSize) {
     wwOnReserve_ = (base_ != nullptr);
 
     if (!base_) {
-        // Retry without MEM_WRITE_WATCH on reserve — will add per-commit
-        base_ = VirtualAlloc(nullptr, (SIZE_T)poolSize_,
-                             MEM_RESERVE, PAGE_NOACCESS);
-        wwOnReserve_ = false;
-    }
-
-    if (!base_) {
         char buf[256];
         snprintf(buf, sizeof(buf),
                  "init FAILED: VirtualAlloc(MEM_RESERVE, %llu MB) failed (err=%lu)",
@@ -82,7 +75,8 @@ bool ShadowPool::commitUpTo(uint64_t neededEnd) {
         return true;
 
     uint64_t commitSize = endPage - committed_;
-    DWORD flags = MEM_COMMIT | MEM_WRITE_WATCH;
+    // MEM_WRITE_WATCH is only valid at reservation, not on these subranges.
+    DWORD flags = MEM_COMMIT;
 
     void* addr = (uint8_t*)base_ + committed_;
     void* result = VirtualAlloc(addr, (SIZE_T)commitSize, flags, PAGE_READWRITE);
@@ -172,7 +166,8 @@ size_t ShadowPool::getDirtyPages(std::vector<uint64_t>& outOffsets) {
     if (!base_ || committed_ == 0) return 0;
 
     ULONG_PTR maxPages = (ULONG_PTR)((committed_ + pageSize_ - 1) / pageSize_);
-    std::vector<void*> pages(maxPages);
+    static thread_local std::vector<void*> pages;
+    if (pages.size()<maxPages) pages.resize(maxPages);
     ULONG_PTR count = maxPages;
     ULONG granularity = 0;
 

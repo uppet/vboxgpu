@@ -1,5 +1,6 @@
 #pragma once
 #include "../../common/bridge_protocol.h"
+#include "../../common/bridge_video.h"
 
 // VBox GPU Bridge — Vulkan ICD (Installable Client Driver)
 // A proxy Vulkan driver that encodes all calls via Venus and sends to Host.
@@ -68,7 +69,15 @@ struct IcdState {
     VkExtent2D swapchainExtent = {800, 600};
 
     // Surface HWND for frame display (GDI blit)
-    HWND presentHwnd = nullptr;
+    std::atomic<HWND> presentHwnd{nullptr};
+    // Flutter keeps independent windows alive in one process. Protect their
+    // presentation cursors separately from command serialization.
+    struct VideoWindow { HWND hwnd; VkExtent2D extent; uint32_t next = 0; int output = -1; };
+    std::mutex windowMutex;
+    std::unordered_map<VkSurfaceKHR, HWND> videoSurfaces;
+    std::unordered_map<VkSwapchainKHR, VideoWindow> videoWindows;
+    uint64_t outputChain = 0;
+    std::atomic<bool> hasPresentedWindow_{false};
 
     // Last non-zero surface extent we reported via SurfaceCapabilitiesKHR.
     // Packed (w << 32) | h. Used as fallback when GetClientRect transiently
@@ -88,7 +97,7 @@ struct IcdState {
         std::vector<VkDescriptorUpdateTemplateEntry> entries;
     };
     std::unordered_map<uint64_t, DescriptorTemplateInfo> descriptorTemplates;
-    std::unordered_set<uint64_t> descriptorPoolIds_; // tracked for cleanup on DestroyDevice
+    std::unordered_map<uint64_t, uint64_t> descriptorPoolOwners_; // pool -> logical device, under ENC_LOCK
     // DXVK-only, opt-in. The encoder lock serializes access with reset/destroy.
     struct SetBatch {
         std::vector<VkDescriptorSet> spare;
@@ -153,6 +162,9 @@ struct IcdState {
     std::map<std::array<uint32_t, 11>, VkMemoryRequirements> imageCache;
     uint32_t querySerial_ = 0;
     bridge::ImageReply imageReply_{};
+    vdv::Result videoReply_{};
+    bool videoEnabled=false, packVideo=false, videoWindowsEnabled=false;
+    std::vector<uint8_t> videoUpload;
 
     // Buffer size tracking: buffer handle → actual size
     std::unordered_map<uint64_t, VkDeviceSize> bufferSizes;
@@ -282,6 +294,12 @@ struct IcdState {
 
     // Roundtrip timing: monotonic sequence ID for each batch
     uint32_t nextSeqId_ = 0;
+    std::unordered_set<uint64_t> downloadCBs_;
+    std::mutex downloadMutex_;
+    std::condition_variable downloadCV_;
+    uint32_t completedDownloadSeq_ = ~0u;
+    bool downloadSubmitted_ = false;
+    bool receiveDownload(const uint8_t* packet, size_t size);
 
     // AcquireNextImageKHR waits here for the imageIndex from the last present's response.
     std::mutex acquireMutex_;
@@ -306,7 +324,15 @@ struct IcdState {
     void triggerDeviceLost(const char* reason);
 
     uint64_t syncGetBufferDeviceAddress(uint64_t bufferId);
-    void blitFrameToWindow();
+    void blitFrameToWindow(HWND target, const std::vector<uint8_t>& pixels, uint32_t width, uint32_t height);
+    // The receiver must keep reading control replies while Win7 is painting.
+    std::thread paintThread;
+    std::mutex paintMutex;
+    HANDLE paintReady = nullptr;
+    std::vector<uint8_t> pendingPixels;
+    HWND pendingWindow = nullptr;
+    uint32_t pendingWidth = 0, pendingHeight = 0;
+    void paintLoop();
 
     void initDefaults();
     bool connectToHost(const char* host, uint16_t port);

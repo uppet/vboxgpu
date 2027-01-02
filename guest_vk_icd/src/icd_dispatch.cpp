@@ -275,14 +275,18 @@ static VkResult VKAPI_CALL icd_vkGetImageViewAddressNVX(VkDevice, VkImageView, v
 bool IcdState::connectToHost(const char* host, uint16_t port) {
     if (!transport.connect(host, port)) { transport.close(); return false; }
     bridge::Adapter a{};
+    auto protocol=getenv("VBOXGPU_VIDEO")?vdv::hello:bridge::hello;
     if (!transport.receiveTimeout(10000) ||
-        !transport.send(reinterpret_cast<const uint8_t*>(&bridge::hello), sizeof(bridge::hello)) ||
+        !transport.send(reinterpret_cast<const uint8_t*>(&protocol), sizeof(protocol)) ||
         transport.recv(reinterpret_cast<uint8_t*>(&a), sizeof(a)) != sizeof(a) ||
-        a.protocol != bridge::hello || !transport.receiveTimeout(0)) {
-        icdDbg("[ICD] Host protocol mismatch or adapter query failed (VPG2 required)");
+        a.protocol != protocol || !transport.receiveTimeout(0)) {
+        icdDbg("[ICD] Host protocol mismatch or adapter query failed (check VPG2/VPG4 settings)");
         transport.close();
         return false;
     }
+    videoEnabled=a.protocol==vdv::hello;
+    const char* windows = getenv("VBOXGPU_VIDEO_WINDOWS");
+    videoWindowsEnabled = videoEnabled && windows && !strcmp(windows, "1");
     if (getenv("VBOXGPU_BULK_DIR")) {
         transport.receiveTimeout(10000);
         if (!transport.startBulk() || !transport.receiveTimeout(0)) {
@@ -291,6 +295,10 @@ bool IcdState::connectToHost(const char* host, uint16_t port) {
             return false;
         }
         icdDbg("[ICD] bulk share connected");
+        if(videoEnabled){
+            std::string marker=std::string(getenv("VBOXGPU_BULK_DIR"))+"\\batch-lz4-v1.txt";
+            packVideo=GetFileAttributesA(marker.c_str())!=INVALID_FILE_ATTRIBUTES;
+        }
         // Only the Win7 game launcher opts in. On this guest the compositor
         // adds several frames after GDI. Windows releases this process's
         // request on exit, including after a crash. Do not change a registry
@@ -454,7 +462,6 @@ void IcdState::flushMappedMemory() {
 
         // --- Phase 1a: Pool dirty pages (single GetWriteWatch) ---
         std::vector<uint64_t> poolPageOffsets;
-        poolPageOffsets.reserve((size_t)(shadowPool.committed() / 4096 + 1));
         shadowPool.getDirtyPages(poolPageOffsets);
 
         if (!poolPageOffsets.empty()) {
@@ -473,6 +480,7 @@ void IcdState::flushMappedMemory() {
                 // Binary search poolPageOffsets for entries in [shadowStart, shadowEnd)
                 auto it = std::lower_bound(poolPageOffsets.begin(),
                     poolPageOffsets.end(), shadowStart);
+                if (it == poolPageOffsets.end() || *it >= shadowEnd) continue;
                 auto& info = dirtyMap[memId];
                 while (it != poolPageOffsets.end() && *it < shadowEnd) {
                     info.offsets.push_back((uintptr_t)(*it - shadowStart));
@@ -492,7 +500,8 @@ void IcdState::flushMappedMemory() {
             if (shadowPool.contains(shadow.ptr)) continue; // handled by pool path
 
             ULONG_PTR maxPages = (ULONG_PTR)((shadow.size + 4095) / 4096);
-            std::vector<void*> pages(maxPages);
+            static thread_local std::vector<void*> pages;
+            if (pages.size()<maxPages) pages.resize(maxPages);
             ULONG_PTR count = maxPages;
             ULONG granularity = 0;
             UINT res = GetWriteWatch(WRITE_WATCH_FLAG_RESET,
@@ -546,9 +555,11 @@ void IcdState::flushMappedMemory() {
     };
 
     size_t pass2Pages = 0, pass3Pages = 0;  // diagnostic: track multi-pass effectiveness
-    collectAndSendDirty();
-    pass2Pages = collectAndSendDirty();  // Pass 2: catch pages dirtied during pass 1
-    pass3Pages = collectAndSendDirty();  // Pass 3: catch pages dirtied during pass 2
+    const size_t firstPages = collectAndSendDirty();
+    // Stop rescanning the full write-watch pool once a video pass is clean.
+    const bool earlyOut = videoWindowsEnabled;
+    if (!earlyOut || firstPages) pass2Pages = collectAndSendDirty();
+    if (!earlyOut || pass2Pages) pass3Pages = collectAndSendDirty();
     static uint32_t pass3HitCount = 0;
     if (pass3Pages > 0 && pass3HitCount < 20) {
         char buf[128];
@@ -599,7 +610,29 @@ bool IcdState::sendBatchLocked(bool isPresent, uint64_t firstSet) {
         if (deviceLost_) return false;
         pendingResponseQueue_.push({isPresent, seqId, tTcpStart, firstSet});
     }
-    bool ok = transport.send(encoder.data(), sendSize);
+    // Keep each batch atomic. Avoid the shared-folder transfer of large
+    // zero-filled pages and UI uploads. The marker belongs to this Host run.
+    const uint8_t* payload=encoder.data();
+    size_t wire=sendSize;
+    if(packVideo && sendSize>=(128u<<10)){
+        size_t capacity=(std::min)(sendSize*7/8,size_t((40u<<20)-8));
+        if(videoUpload.size()<capacity+8)videoUpload.resize(capacity+8);
+        int compressed=LZ4_compress_fast(reinterpret_cast<const char*>(payload),
+            reinterpret_cast<char*>(videoUpload.data()+8),int(sendSize),int(capacity),6);
+        if(compressed>0){
+            auto size=uint32_t(sendSize);
+            memcpy(videoUpload.data(),&vdv::packedBatch,4);
+            memcpy(videoUpload.data()+4,&size,4);
+            payload=videoUpload.data();
+            wire=compressed+8;
+        }
+        if(sendSize>=(4u<<20)){
+            char line[100];
+            snprintf(line,sizeof(line),"[VideoUpload] raw=%zu wire=%zu seq=%u",sendSize,wire,seqId);
+            icdDbg(line);
+        }
+    }
+    bool ok = transport.send(payload, wire);
     uint64_t tTcpEnd = rtNowUs();
     sendInFlightTid_.store(0, std::memory_order_release);
     sendStartUs_.store(0, std::memory_order_release);
@@ -615,7 +648,7 @@ bool IcdState::sendBatchLocked(bool isPresent, uint64_t firstSet) {
     }
     // Keep the steady-state buffer, but release very large level uploads on Win32.
     auto& storage = encoder.w_.buffer();
-    if (storage.capacity() > (24u << 20)) std::vector<uint8_t>().swap(storage);
+    if (storage.capacity() > ((packVideo?80u:24u) << 20)) std::vector<uint8_t>().swap(storage);
     else storage.clear();
     if (!ok) {
         icdDbg(("[ICD] sendBatch FAILED: size=" + std::to_string(sendSize) + " present=" + std::to_string((int)isPresent)).c_str());
@@ -699,6 +732,12 @@ void IcdState::stopRecvThread() {
     recvRunning_ = false;
     transport.close(); // unblocks any pending recv
     if (recvThread_.joinable()) recvThread_.join();
+    if (paintThread.joinable()) {
+        SetEvent(paintReady);
+        paintThread.join();
+        CloseHandle(paintReady);
+        paintReady = nullptr;
+    }
 }
 
 void IcdState::startWatchdog() {
@@ -719,6 +758,12 @@ void IcdState::watchdogLoop() {
     };
     uint64_t prev[WD_COUNT] = {};
     int silentTicks = 0;
+    // A paused, minimized or prewarmed video player may legitimately be
+    // idle or hidden. Leave its window lifecycle to the browser. Keep the
+    // transport watchdog active.
+    if (videoWindowsEnabled)
+        icdDbg(("[ICD-WD] Multi-window video pid=" + std::to_string(GetCurrentProcessId()) +
+                " game window recovery off").c_str());
     while (wdRunning_) {
         std::this_thread::sleep_for(std::chrono::seconds(1));
         if (!wdRunning_) break;
@@ -736,7 +781,9 @@ void IcdState::watchdogLoop() {
         // recovery hacks (KICK/WM_ACTIVATE/SW_RESTORE) are no-ops because
         // there's no hwnd to target. After 10s with zero visible top-level
         // windows for this process, force-exit so the user can restart.
-        {
+        // Offscreen applications (e.g. ANGLE GPU subprocesses) never own a
+        // presentation window. Absence is only meaningful after a swapchain.
+        if (!videoWindowsEnabled && hasPresentedWindow_.load(std::memory_order_acquire)) {
             static int noHwndTicks = 0;
             int visTop = 0;
             EnumWindows([](HWND h, LPARAM lp) -> BOOL {
@@ -887,7 +934,7 @@ void IcdState::watchdogLoop() {
             // tolerating 3s of idle "in case it's a brief lull".
             //   silent==1s : PostMessage + PostThreadMessage
             //   silent>=2s : add InvalidateRect (force WM_PAINT)
-            bool doKick   = (silentTicks >= 1);
+            bool doKick   = !videoWindowsEnabled && hw && (silentTicks >= 1);
             bool forcePaint = (silentTicks >= 2);
             if (doKick) {
                 struct KickCtx {
@@ -1024,13 +1071,64 @@ void IcdState::triggerDeviceLost(const char* reason) {
     }
     acquireCV_.notify_all();
     bdaCV_.notify_all();
+    downloadCV_.notify_all();
     std::lock_guard<std::mutex> lock(allocMutex_);
     allocCV_.notify_all();
 }
 
+// Periodic totals, never log media data. Encoder lock serializes RPC timings.
+namespace {
+struct VideoTimes {
+    uint64_t start=0, rpc[11]{}, calls[11]{}, watch=0, submits=0, download=0, waits=0;
+    std::atomic<uint64_t> raw{0},wire{0};
+    void report(uint64_t now) {
+        if(!start)start=now;
+        if(now-start<1000000)return;
+        char line[440];
+        snprintf(line,sizeof(line),
+            "[VideoStats] us=%llu submit=%llu watchUs=%llu frame=%llu/%llu promote=%llu/%llu describe=%llu/%llu keyed=%llu/%llu drain=%llu/%llu download=%llu/%llu raw=%llu wire=%llu",
+            now-start,submits,watch,calls[vdv::frame],rpc[vdv::frame],
+            calls[vdv::promote],rpc[vdv::promote],calls[vdv::describe],rpc[vdv::describe],
+            calls[vdv::acquire]+calls[vdv::release],rpc[vdv::acquire]+rpc[vdv::release],
+            calls[vdv::drain],rpc[vdv::drain],waits,download,raw.exchange(0),wire.exchange(0));
+        icdDbg(line);
+        for(unsigned i=0;i<11;i++)rpc[i]=calls[i]=0;
+        start=now;watch=submits=download=waits=0;
+    }
+};
+VideoTimes vt;
+}
+bool IcdState::receiveDownload(const uint8_t* packet, size_t size) {
+    BridgeDownload d{};
+    memcpy(&d,packet,sizeof(d));
+    const uint64_t bytes=uint64_t(d.widthBytes)*d.height;
+    if (!bytes || bytes>(videoEnabled?20:12)*1024u*1024u || d.pitch<d.widthBytes || d.height>16384) return false;
+    if(videoEnabled){vt.raw+=bytes;vt.wire+=size;}
+    const uint64_t span=uint64_t(d.pitch)*(d.height-1)+d.widthBytes;
+    std::lock_guard<std::timed_mutex> lock(mappedMutex);
+    auto m=memoryShadows.find(d.memory);
+    if (m==memoryShadows.end() || !m->second.ptr || d.offset>m->second.size || span>m->second.size-d.offset) return false;
+    auto dest=static_cast<char*>(m->second.ptr)+d.offset;
+    std::vector<char> packed;
+    if (d.widthBytes!=d.pitch) packed.resize(size_t(bytes));
+    if (LZ4_decompress_safe((const char*)packet+sizeof(d),packed.empty()?dest:packed.data(),
+                            int(size-sizeof(d)),int(bytes))!=int(bytes)) return false;
+    if (!packed.empty()) {
+        for (uint32_t y=0;y<d.height;y++)
+            memcpy(dest+size_t(y)*d.pitch,packed.data()+size_t(y)*d.widthBytes,d.widthBytes);
+    } else {
+        // Avoid sending these same pixels back on the next dirty-page flush.
+        // Leave partial pages alone because another allocation can share them.
+        uintptr_t first=(uintptr_t(dest)+4095)&~uintptr_t(4095);
+        uintptr_t last=uintptr_t(dest+bytes)&~uintptr_t(4095);
+        if (last>first) ResetWriteWatch(reinterpret_cast<void*>(first),last-first);
+    }
+    return true;
+}
+
 void IcdState::recvLoop() {
     // 1080p incompressible BGRA can approach the full LZ4 bound.
-    constexpr size_t RECV_BUF_SIZE = 16 * 1024 * 1024;
+    const size_t RECV_BUF_SIZE = (videoEnabled?32:16) * 1024 * 1024;
     std::vector<uint8_t> recvBuf(RECV_BUF_SIZE);
 
     while (recvRunning_) {
@@ -1040,6 +1138,29 @@ void IcdState::recvLoop() {
             break;
         }
 
+        size_t prefix=0;
+        while (n-prefix>=8 && !memcmp(recvBuf.data()+prefix,&BridgeDownload::tag,4)) {
+            uint32_t len=0;
+            memcpy(&len,recvBuf.data()+prefix+4,4);
+            if (len<=sizeof(BridgeDownload) || len>n-prefix-8 ||
+                memcmp(recvBuf.data()+prefix+8,&BridgeDownload::tag,4) ||
+                !receiveDownload(recvBuf.data()+prefix+8,len)) {
+                triggerDeviceLost("invalid staging download");
+                return;
+            }
+            prefix+=8+len;
+        }
+        if (prefix) {
+            n-=prefix;
+            if (n<28) { triggerDeviceLost("missing staging acknowledgement"); return; }
+            memmove(recvBuf.data(),recvBuf.data()+prefix,n);
+        }
+        if(n==sizeof(vdv::Result) && !memcmp(recvBuf.data(),&vdv::reply,4)){
+            std::lock_guard<std::mutex> lock(allocMutex_);
+            memcpy(&videoReply_,recvBuf.data(),sizeof(videoReply_));
+            allocCV_.notify_one();
+            continue;
+        }
         // Pure queries aren't command batches. Never pop a pending present for one.
         if (n == sizeof(bridge::ImageReply) &&
             memcmp(recvBuf.data(), &bridge::queryImage, sizeof(bridge::queryImage)) == 0) {
@@ -1124,7 +1245,31 @@ void IcdState::recvLoop() {
                     frameWidth = w;
                     frameHeight = h;
                     frameValid = true;
-                    blitFrameToWindow(); // rate limit depends on transport
+                    HWND target = presentHwnd.load();
+#ifndef VBOXGPU_DEBUG_SCREENSHOTS
+                    // Offscreen services and adapter probes never need a GUI worker.
+                    if (target && !paintReady && videoWindowsEnabled) {
+                        paintReady = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+                        if (paintReady) {
+                            try { paintThread = std::thread([this]{ paintLoop(); }); }
+                            catch (const std::system_error&) {
+                                CloseHandle(paintReady);
+                                paintReady = nullptr;
+                            }
+                        }
+                    }
+#endif
+                    if (target && paintReady) {
+                        // One replaceable complete frame, never a queue of old UI frames.
+                        std::lock_guard<std::mutex> lock(paintMutex);
+                        pendingPixels.swap(framePixels);
+                        pendingWidth = w;
+                        pendingHeight = h;
+                        pendingWindow = target;
+                        SetEvent(paintReady);
+                    } else if (target) {
+                        blitFrameToWindow(target, framePixels, w, h);
+                    }
 #if VBOXGPU_TIMING
                     RT_LOG(batchSeqId, "T9", "roundtrip=%.2fms",
                            (rtNowUs() - batchSendTs) / 1000.0);
@@ -1223,6 +1368,12 @@ void IcdState::recvLoop() {
             allocCV_.notify_one();
         }
 
+        {
+            std::lock_guard<std::mutex> lock(downloadMutex_);
+            completedDownloadSeq_ = batchSeqId;
+            downloadCV_.notify_one();
+        }
+
         // Signal the appropriate waiter
         if (isPresent) {
             std::lock_guard<std::mutex> lock(acquireMutex_);
@@ -1266,9 +1417,29 @@ uint64_t IcdState::syncGetBufferDeviceAddress(uint64_t bufferId) {
     return result;
 }
 
-void IcdState::blitFrameToWindow() {
-    if (!frameValid || !presentHwnd || framePixels.empty()) return;
+void IcdState::paintLoop() {
+    std::vector<uint8_t> pixels;
+    while (recvRunning_) {
+        if (WaitForSingleObject(paintReady, INFINITE) != WAIT_OBJECT_0 || !recvRunning_) break;
+        // Keep the final paused frame even if it arrived before the next tick.
+        auto due = lastBlitTime + std::chrono::milliseconds(8);
+        if (std::chrono::steady_clock::now() < due) std::this_thread::sleep_until(due);
+        std::unique_lock<std::mutex> lock(paintMutex);
+        if (!pendingWindow || !recvRunning_) continue;
+        HWND target = pendingWindow;
+        pendingWindow = nullptr;
+        pixels.swap(pendingPixels);
+        const auto w = pendingWidth, h = pendingHeight;
+        lock.unlock();
+        DWORD pid = 0;
+        if (target != presentHwnd.load() || !IsWindowVisible(target) ||
+            !GetWindowThreadProcessId(target, &pid) || pid != GetCurrentProcessId()) continue;
+        blitFrameToWindow(target, pixels, w, h);
+    }
+}
 
+void IcdState::blitFrameToWindow(HWND target, const std::vector<uint8_t>& pixels,
+                                 uint32_t width, uint32_t height) {
     // Cap GDI blits (~60 Hz TCP or ~120 Hz bulk) to avoid saturation when
     // host renders 1000+ FPS via async LZ4. Game loop stays fast; only
     // display output is capped.
@@ -1277,42 +1448,42 @@ void IcdState::blitFrameToWindow() {
                          now - lastBlitTime).count();
     static const bool measure = getenv("VBOXGPU_BLIT_STATS") != nullptr;
     static const int interval = getenv("VBOXGPU_BULK_DIR") ? 8 : BLIT_INTERVAL_MS;
-    if (elapsedMs < interval) return;
+    if (!paintReady && elapsedMs < interval) return;
     lastBlitTime = now;
 
-    HDC hdc = GetDC(presentHwnd);
+    HDC hdc = GetDC(target);
     if (!hdc) return;
 
     // BITMAPINFO for top-down BGRA (negative height = top-down)
     BITMAPINFO bmi{};
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = static_cast<LONG>(frameWidth);
-    bmi.bmiHeader.biHeight = -static_cast<LONG>(frameHeight); // top-down
+    bmi.bmiHeader.biWidth = static_cast<LONG>(width);
+    bmi.bmiHeader.biHeight = -static_cast<LONG>(height); // top-down
     bmi.bmiHeader.biPlanes = 1;
     bmi.bmiHeader.biBitCount = 32;
     bmi.bmiHeader.biCompression = BI_RGB;
 
     // Get client rect for potential stretching
     RECT rc;
-    GetClientRect(presentHwnd, &rc);
+    GetClientRect(target, &rc);
     int dstW = rc.right - rc.left;
     int dstH = rc.bottom - rc.top;
 
     int rows;
-    if (dstW == (int)frameWidth && dstH == (int)frameHeight) {
+    if (dstW == (int)width && dstH == (int)height) {
         // Exact match: fast path
-        rows = SetDIBitsToDevice(hdc, 0, 0, frameWidth, frameHeight,
-                          0, 0, 0, frameHeight,
-                          framePixels.data(), &bmi, DIB_RGB_COLORS);
+        rows = SetDIBitsToDevice(hdc, 0, 0, width, height,
+                          0, 0, 0, height,
+                          pixels.data(), &bmi, DIB_RGB_COLORS);
     } else {
         // Stretch to fit
         SetStretchBltMode(hdc, COLORONCOLOR);
         rows = StretchDIBits(hdc, 0, 0, dstW, dstH,
-                      0, 0, frameWidth, frameHeight,
-                      framePixels.data(), &bmi, DIB_RGB_COLORS, SRCCOPY);
+                      0, 0, width, height,
+                      pixels.data(), &bmi, DIB_RGB_COLORS, SRCCOPY);
     }
 
-    ReleaseDC(presentHwnd, hdc);
+    ReleaseDC(target, hdc);
     if (measure && rows > 0) {
         LARGE_INTEGER counter;
         QueryPerformanceCounter(&counter);
@@ -1696,17 +1867,35 @@ static void VKAPI_CALL icd_vkGetPhysicalDeviceFormatProperties2(
 }
 
 // --- Surface ---
+static HWND surfaceWindow(VkSurfaceKHR surface) {
+    if (g_icd.videoWindowsEnabled) {
+        std::lock_guard<std::mutex> lock(g_icd.windowMutex);
+        auto it = g_icd.videoSurfaces.find(surface);
+        if (it != g_icd.videoSurfaces.end()) return it->second;
+    }
+    return g_icd.presentHwnd.load();
+}
+
 static VkResult VKAPI_CALL icd_vkCreateWin32SurfaceKHR(
     VkInstance, const VkWin32SurfaceCreateInfoKHR* pInfo, const VkAllocationCallbacks*, VkSurfaceKHR* p)
 {
     *p = (VkSurfaceKHR)g_icd.handles.alloc();
     if (pInfo && pInfo->hwnd) {
-        g_icd.presentHwnd = pInfo->hwnd;
+        if (g_icd.videoWindowsEnabled) {
+            std::lock_guard<std::mutex> lock(g_icd.windowMutex);
+            g_icd.videoSurfaces[*p] = pInfo->hwnd;
+        } else g_icd.presentHwnd = pInfo->hwnd;
+        if (pInfo->hwnd) g_icd.hasPresentedWindow_.store(true,std::memory_order_release);
     }
     return VK_SUCCESS;
 }
 
-static void VKAPI_CALL icd_vkDestroySurfaceKHR(VkInstance, VkSurfaceKHR, const VkAllocationCallbacks*) {}
+static void VKAPI_CALL icd_vkDestroySurfaceKHR(VkInstance, VkSurfaceKHR surface, const VkAllocationCallbacks*) {
+    if (g_icd.videoWindowsEnabled) {
+        std::lock_guard<std::mutex> lock(g_icd.windowMutex);
+        g_icd.videoSurfaces.erase(surface);
+    }
+}
 
 static VkResult VKAPI_CALL icd_vkGetPhysicalDeviceSurfaceSupportKHR(
     VkPhysicalDevice, uint32_t, VkSurfaceKHR, VkBool32* p)
@@ -1716,7 +1905,7 @@ static VkResult VKAPI_CALL icd_vkGetPhysicalDeviceSurfaceSupportKHR(
 }
 
 static VkResult VKAPI_CALL icd_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
-    VkPhysicalDevice, VkSurfaceKHR, VkSurfaceCapabilitiesKHR* p)
+    VkPhysicalDevice, VkSurfaceKHR surface, VkSurfaceCapabilitiesKHR* p)
 {
     memset(p, 0, sizeof(*p));
     p->minImageCount = 2;
@@ -1735,9 +1924,9 @@ static VkResult VKAPI_CALL icd_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
     // game decides device-remove → another reset → DLL reload death loop.
     // Observed in UltraKill 1920x1080 → 800x600 resolution change repro.
     uint32_t rawW = 0, rawH = 0;
-    if (g_icd.presentHwnd) {
+    if (HWND window = surfaceWindow(surface)) {
         RECT cr{};
-        GetClientRect(g_icd.presentHwnd, &cr);
+        GetClientRect(window, &cr);
         rawW = (uint32_t)(cr.right - cr.left);
         rawH = (uint32_t)(cr.bottom - cr.top);
     }
@@ -1823,16 +2012,24 @@ static void VKAPI_CALL icd_vkDestroyDevice(VkDevice device, const VkAllocationCa
     ICD_TRACE("DestroyDev");
     // Don't stop recv thread or disconnect — DXUT may destroy and recreate devices.
     // The TCP connection is per-ICD-lifetime, not per-device.
-    icdDbg("[ICD] DestroyDevice");
-    // Reset all descriptor pools so the host releases accumulated descSets.
-    // DXVK relies on vkDestroyDevice to implicitly destroy pools — but we
-    // don't forward DestroyDevice to host, so we must explicitly reset them.
+    // Several logical devices share one host connection. A player may
+    // replace its decoder while Flutter still uses its own descriptor sets.
+    // Retire only leftover pools of this device, including cached batches.
     {
         ENC_LOCK;
-        g_icd.batchPools.clear();
-        for (uint64_t poolId : g_icd.descriptorPoolIds_)
-            g_icd.encoder.cmdBridgeResetDescriptorPool(poolId, 0);
-        g_icd.descriptorPoolIds_.clear();
+        const auto owner = toId(device);
+        auto& pools = g_icd.descriptorPoolOwners_;
+        for (auto it = pools.begin(); it != pools.end();) {
+            if (it->second != owner) {
+                ++it;
+                continue;
+            }
+            g_icd.batchPools.erase(it->first);
+            g_icd.encoder.cmdDestroyDescriptorPool(1, it->first);
+            it = pools.erase(it);
+        }
+        icdDbg(("[ICD] DestroyDevice id=" + std::to_string(owner) +
+                " otherPools=" + std::to_string(pools.size())).c_str());
     }
     if (device) delete reinterpret_cast<DispatchableHandle*>(device);
 }
@@ -2357,8 +2554,14 @@ static VkResult VKAPI_CALL icd_vkCreateSwapchainKHR(
         icdDbg(buf);
     }
 
-    g_icd.swapchainExtent = pInfo->imageExtent;
-    g_icd.swapchainFormat = pInfo->imageFormat;
+    if (g_icd.videoWindowsEnabled) {
+        auto window = surfaceWindow(pInfo->surface);
+        std::lock_guard<std::mutex> lock(g_icd.windowMutex);
+        g_icd.videoWindows[*p] = {window, pInfo->imageExtent};
+    } else {
+        g_icd.swapchainExtent = pInfo->imageExtent;
+        g_icd.swapchainFormat = pInfo->imageFormat;
+    }
 
     // Keep in-flight replies in wire order, including allocation results.
     // Clearing the FIFO on resize associates old replies with new requests.
@@ -2367,7 +2570,7 @@ static VkResult VKAPI_CALL icd_vkCreateSwapchainKHR(
         g_icd.imageIndexReady_ = false;
     }
     g_icd.firstPresented_ = false;
-    g_icd.acquireNextIdx_ = 0;
+    if (!g_icd.videoWindowsEnabled) g_icd.acquireNextIdx_ = 0;
 
     // Tell host to create swapchain
     {
@@ -2386,6 +2589,14 @@ static VkResult VKAPI_CALL icd_vkCreateSwapchainKHR(
 
 static void VKAPI_CALL icd_vkDestroySwapchainKHR(VkDevice, VkSwapchainKHR sc, const VkAllocationCallbacks*) {
     if (!sc) return;
+    if (g_icd.videoWindowsEnabled) {
+        std::lock_guard<std::mutex> lock(g_icd.windowMutex);
+        g_icd.videoWindows.erase(sc);
+        if (g_icd.outputChain == (uint64_t)sc) {
+            g_icd.outputChain = 0;
+            g_icd.presentHwnd = nullptr;
+        }
+    }
     // A1.5a: forward destroy to host so it can release VkSwapchainKHR + sentinel
     // images + image views. Without this, every guest-side resolution change
     // leaks one swapchain on host (driver still references), and reverse swap-
@@ -2411,19 +2622,19 @@ static void VKAPI_CALL icd_vkDestroySwapchainKHR(VkDevice, VkSwapchainKHR sc, co
 }
 
 static VkResult VKAPI_CALL icd_vkGetSwapchainImagesKHR(
-    VkDevice, VkSwapchainKHR, uint32_t* pCount, VkImage* pImages)
+    VkDevice, VkSwapchainKHR sc, uint32_t* pCount, VkImage* pImages)
 {
     if (!pImages) { *pCount = g_icd.swapchainImageCount; return VK_SUCCESS; }
     uint32_t n = g_icd.swapchainImageCount;
     if (*pCount < n) n = *pCount;
     for (uint32_t i = 0; i < n; i++)
-        pImages[i] = (VkImage)(0xFFF00000ull + i); // sentinel values
+        pImages[i] = (VkImage)vdv::swapImage(g_icd.videoEnabled ? uint64_t(sc) : 0, i);
     *pCount = n;
     return VK_SUCCESS;
 }
 
 static VkResult VKAPI_CALL icd_vkAcquireNextImageKHR(
-    VkDevice, VkSwapchainKHR, uint64_t timeout, VkSemaphore, VkFence, uint32_t* pIndex)
+    VkDevice, VkSwapchainKHR sc, uint64_t timeout, VkSemaphore, VkFence, uint32_t* pIndex)
 {
     ICD_TRACE("AcqNextImg");
     g_icd.wdCounters_[IcdState::WD_ACQUIRE_NEXT_IMG].fetch_add(1, std::memory_order_relaxed);
@@ -2431,10 +2642,19 @@ static VkResult VKAPI_CALL icd_vkAcquireNextImageKHR(
     // A window resize invalidates the old Win32 extent. DXVK may otherwise
     // keep the previous surface and silently rescale the new back buffer.
     RECT rc{};
-    if (g_icd.presentHwnd && !IsIconic(g_icd.presentHwnd) &&
-        GetClientRect(g_icd.presentHwnd, &rc) && rc.right > 0 && rc.bottom > 0 &&
-        (uint32_t(rc.right) != g_icd.swapchainExtent.width ||
-         uint32_t(rc.bottom) != g_icd.swapchainExtent.height))
+    HWND window = g_icd.presentHwnd.load();
+    auto extent = g_icd.swapchainExtent;
+    if (g_icd.videoWindowsEnabled) {
+        std::lock_guard<std::mutex> lock(g_icd.windowMutex);
+        auto it = g_icd.videoWindows.find(sc);
+        if (it == g_icd.videoWindows.end()) return VK_ERROR_OUT_OF_DATE_KHR;
+        window = it->second.hwnd;
+        extent = it->second.extent;
+    }
+    if (window && !IsIconic(window) &&
+        GetClientRect(window, &rc) && rc.right > 0 && rc.bottom > 0 &&
+        (uint32_t(rc.right) != extent.width ||
+         uint32_t(rc.bottom) != extent.height))
         return VK_ERROR_OUT_OF_DATE_KHR;
     // Async protocol with bounded in-flight: allow up to MAX_IN_FLIGHT present
     // batches before blocking. Guest rotates imageIndex locally; host uses its
@@ -2452,8 +2672,15 @@ static VkResult VKAPI_CALL icd_vkAcquireNextImageKHR(
     // Rotating local index — not tied to host's currentImageIndex.
     // Stored on IcdState (not function-local static) so multi-swapchain
     // rebinds restart from 0 with the swapchain.
-    *pIndex = g_icd.acquireNextIdx_;
-    g_icd.acquireNextIdx_ = (g_icd.acquireNextIdx_ + 1) % g_icd.swapchainImageCount;
+    if (g_icd.videoWindowsEnabled) {
+        std::lock_guard<std::mutex> lock(g_icd.windowMutex);
+        auto& next = g_icd.videoWindows.at(sc).next;
+        *pIndex = next;
+        next = (next + 1) % g_icd.swapchainImageCount;
+    } else {
+        *pIndex = g_icd.acquireNextIdx_;
+        g_icd.acquireNextIdx_ = (g_icd.acquireNextIdx_ + 1) % g_icd.swapchainImageCount;
+    }
     // Clear per-frame buffer flush dedup set
     {
         std::lock_guard<std::mutex> lk(g_icd.flushedBuffersMutex_);
@@ -2511,13 +2738,55 @@ static VkResult VKAPI_CALL icd_vkQueuePresentKHR(VkQueue q, const VkPresentInfoK
     if (g_icd.deviceLost_.load(std::memory_order_acquire)) return VK_ERROR_DEVICE_LOST;
     static const bool overlay = [] {
         const char* mode = getenv("VBOXGPU_OVERLAY");
+        auto dir=getenv("VBOXGPU_BULK_DIR");
+        if(g_icd.videoWindowsEnabled && dir)
+            return GetFileAttributesA((std::string(dir)+"\\video-overlay-v1.txt").c_str())!=INVALID_FILE_ATTRIBUTES;
         return mode && !strcmp(mode, "1");
     }();
-    bridge::OverlayFrame frame{};
-    if (overlay) frame = guestOverlayFrame(g_icd.presentHwnd);
-    g_icd.encoder.cmdBridgeQueuePresent(2, // H_QUEUE
-        ndToId((uint64_t)pInfo->pSwapchains[0]),
-        pInfo->waitSemaphoreCount > 0 ? ndToId((uint64_t)pInfo->pWaitSemaphores[0]) : 0, overlay ? &frame : nullptr);
+    auto sc = pInfo->pSwapchains[0];
+    HWND window = g_icd.presentHwnd.load();
+    bool publish = true;
+    if (g_icd.videoWindowsEnabled) {
+        std::lock_guard<std::mutex> lock(g_icd.windowMutex);
+        auto it = g_icd.videoWindows.find(sc);
+        if (it == g_icd.videoWindows.end()) return VK_ERROR_OUT_OF_DATE_KHR;
+        auto& state = it->second;
+        window = state.hwnd;
+        auto root = GetAncestor(window, GA_ROOT);
+        HWND active = g_icd.presentHwnd.load();
+        bool visible = window && IsWindowVisible(window) && root && !IsIconic(root);
+        // A single display lane cannot interleave two Flutter windows.
+        // Prefer the active player, retaining it while menus have focus.
+        publish = visible && (active == window || !active || !IsWindowVisible(active) ||
+            IsIconic(GetAncestor(active, GA_ROOT)) || GetForegroundWindow() == root);
+        if (publish) {
+            g_icd.outputChain = (uint64_t)sc;
+            g_icd.presentHwnd = window;
+        }
+        if (state.output != int(publish)) {
+            char msg[192], cls[60]{};
+            GetClassNameA(window,cls,sizeof(cls));
+            snprintf(msg,sizeof(msg),"[VideoWindow] sc=%llu hwnd=%p class=%s visible=%d output=%d live=%zu",
+                (uint64_t)sc,window,cls,int(visible),int(publish),g_icd.videoWindows.size());
+            icdDbg(msg);
+            state.output = int(publish);
+        }
+    }
+    // Keep each window's signal, present and batch boundary together.
+    std::unique_lock<std::recursive_mutex> presentLock(g_icd.encoder.mutex_, std::defer_lock);
+    if (g_icd.videoWindowsEnabled) presentLock.lock();
+    if (publish) {
+        bridge::OverlayFrame frame{};
+        if (overlay) frame = guestOverlayFrame(window);
+        g_icd.encoder.cmdBridgeQueuePresent(2, (uint64_t)sc,
+            pInfo->waitSemaphoreCount ? (uint64_t)pInfo->pWaitSemaphores[0] : 0, overlay ? &frame : nullptr);
+    } else {
+        // Consume the binary signal and rotate this offscreen ring without
+        // reading back a hidden window or changing the active overlay.
+        for (uint32_t i = 0; i < pInfo->waitSemaphoreCount; ++i)
+            g_icd.encoder.cmdQueueSubmit(toId(q), 0, (uint64_t)pInfo->pWaitSemaphores[i], 0, 0);
+        g_icd.encoder.cmdBridgeAcquireNextImage((uint64_t)sc, 0);
+    }
 
     // Walk pNext for VkSwapchainPresentFenceInfoEXT (sType=1000275001) —
     // DXVK presenter attaches fences that must be signaled after present completes.
@@ -2540,11 +2809,27 @@ static VkResult VKAPI_CALL icd_vkQueuePresentKHR(VkQueue q, const VkPresentInfoK
 
     // Fire-and-forget: send batch to host. Recv thread will receive the response,
     // update currentImageIndex, blit the frame, and signal acquireCV_.
-    if (!g_icd.sendBatch(true)) {
+    if (!g_icd.sendBatch(publish)) {
         icdDbg("[ICD] QueuePresent: sendBatch FAILED — host disconnected?");
         return VK_ERROR_DEVICE_LOST;
     }
+    if (presentLock.owns_lock()) presentLock.unlock();
     g_icd.firstPresented_ = true;
+
+    // Flutter retains a hidden swapchain for reuse after the player closes.
+    // Avoid sending the same hidden window at full speed indefinitely. Allow
+    // startup and transitions, and never delay a merely obscured window.
+    if (g_icd.videoWindowsEnabled) {
+        static thread_local ULONGLONG hiddenSince = 0;
+        if (!publish) {
+            const auto now = GetTickCount64();
+            if (!hiddenSince) hiddenSince = now;
+            if (now - hiddenSince > 1000)
+                std::this_thread::sleep_for(std::chrono::milliseconds(125));
+        } else {
+            hiddenSince = 0;
+        }
+    }
 
 #ifdef VBOXGPU_DEBUG_SCREENSHOTS
     // Debug: save first few returned frames to BMP for verification
@@ -2991,6 +3276,8 @@ static VkResult VKAPI_CALL icd_vkBeginCommandBuffer(VkCommandBuffer cb, const Vk
     // surface DXGI_ERROR_DEVICE_REMOVED to the game, which can then reset.
     if (g_icd.deviceLost_.load(std::memory_order_acquire)) return VK_ERROR_DEVICE_LOST;
     uint64_t id = toId(cb);
+    ENC_LOCK;
+    g_icd.downloadCBs_.erase(id);
     g_icd.encoder.cmdBeginCommandBuffer(id);
     return VK_SUCCESS;
 }
@@ -3116,6 +3403,25 @@ static VkResult VKAPI_CALL icd_vkGetFenceStatus(VkDevice, VkFence) {
 // Send at a complete submit boundary so ordered upload commands cannot
 // accumulate past the receiver limit. Leave space in a 16 MiB bulk slot.
 static VkResult flushLargeSubmitLocked() {
+    if(g_icd.videoEnabled){
+        vt.watch+=g_icd.lastFlushUs_.load(std::memory_order_relaxed);++vt.submits;
+    }
+    if (g_icd.downloadSubmitted_) {
+        auto start=rtNowUs();
+        g_icd.downloadSubmitted_=false;
+        uint32_t seq=g_icd.nextSeqId_;
+        if (!g_icd.sendBatchLocked(false)) return VK_ERROR_DEVICE_LOST;
+        std::unique_lock<std::mutex> lock(g_icd.downloadMutex_);
+        if (!g_icd.downloadCV_.wait_for(lock,std::chrono::seconds(10),[seq]{
+              return g_icd.deviceLost_ || g_icd.completedDownloadSeq_==seq;
+        })) {
+            lock.unlock();
+            g_icd.triggerDeviceLost("staging download timeout");
+            return VK_ERROR_DEVICE_LOST;
+        }
+        if(g_icd.videoEnabled){vt.download+=rtNowUs()-start;++vt.waits;}
+        return g_icd.deviceLost_?VK_ERROR_DEVICE_LOST:VK_SUCCESS;
+    }
     if (g_icd.encoder.size() >= (8u << 20) && !g_icd.sendBatchLocked(false))
         return VK_ERROR_DEVICE_LOST;
     return VK_SUCCESS;
@@ -3157,6 +3463,7 @@ static VkResult VKAPI_CALL icd_vkQueueSubmit(VkQueue q, uint32_t count, const Vk
                 uint64_t ws = (j == 0) ? waitSem : 0;
                 uint64_t ss = (j == cbCount - 1) ? sigSem : 0;
                 uint64_t f  = (isLast && j == cbCount - 1) ? (uint64_t)fence : 0;
+                if (g_icd.downloadCBs_.count(cbId)) g_icd.downloadSubmitted_ = true;
                 g_icd.encoder.cmdQueueSubmit(toId(q), cbId, ws, ss, f, ws ? waitValue : 0, ss ? signalValue : 0);
             }
         }
@@ -3196,6 +3503,7 @@ static VkResult VKAPI_CALL icd_vkQueueSubmit2(VkQueue q, uint32_t count, const V
                 uint64_t ws = (j == 0) ? waitSem : 0;
                 uint64_t ss = (j == cbCount - 1) ? sigSem : 0;
                 uint64_t f  = (isLast && j == cbCount - 1) ? (uint64_t)fence : 0;
+                if (g_icd.downloadCBs_.count(cbId)) g_icd.downloadSubmitted_ = true;
                 g_icd.encoder.cmdQueueSubmit(toId(q), cbId, ws, ss, f, ws ? waitValue : 0, ss ? signalValue : 0);
             }
         }
@@ -3235,7 +3543,10 @@ static VkResult VKAPI_CALL icd_vkAllocateMemory(VkDevice, const VkMemoryAllocate
             return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
     }
-    g_icd.memoryShadows[id] = {shadow, allocSize};
+    {
+        std::lock_guard<std::timed_mutex> lock(g_icd.mappedMutex);
+        g_icd.memoryShadows[id] = {shadow, allocSize};
+    }
     g_icd.encoder.cmdAllocateMemory(1, id, pInfo->allocationSize, pInfo->memoryTypeIndex);
 
     return VK_SUCCESS;
@@ -3273,6 +3584,8 @@ static VkResult VKAPI_CALL icd_vkMapMemory(VkDevice, VkDeviceMemory memory, VkDe
     g_icd.wdCounters_[IcdState::WD_MAP_MEM].fetch_add(1, std::memory_order_relaxed);
     uint64_t memId = (uint64_t)memory;
     // Return a pointer into the per-memory shadow buffer (persistent mapping safe)
+    std::lock_guard<std::timed_mutex> lock(g_icd.mappedMutex);
+    MappedOwnerScope _mlo(MM_MAP_MEM);
     auto it = g_icd.memoryShadows.find(memId);
     if (it == g_icd.memoryShadows.end() || !it->second.ptr) {
         // Lazy shadow allocation: DEVICE_LOCAL memory may be mapped by DXVK
@@ -3293,8 +3606,6 @@ static VkResult VKAPI_CALL icd_vkMapMemory(VkDevice, VkDeviceMemory memory, VkDe
     }
     VkDeviceSize actualSize = (size == VK_WHOLE_SIZE) ? (it->second.size - offset) : size;
     *ppData = (uint8_t*)it->second.ptr + offset;
-    std::lock_guard<std::timed_mutex> lock(g_icd.mappedMutex);
-    MappedOwnerScope _mlo(MM_MAP_MEM);
     g_icd.mappedRegions.push_back({memId, offset, actualSize, *ppData, false});
     // Always log MapMemory to track address space usage
     {
@@ -3332,13 +3643,29 @@ static void VKAPI_CALL icd_vkUnmapMemory(VkDevice, VkDeviceMemory memory) {
     // encoder.mutex_ and waiting on mappedMutex while this path holds mappedMutex
     // and waits on encoder.mutex_ via cmdWriteMemory's ENC_GUARD.
     ENC_LOCK;
+    // DXVK retires large staging allocations when the decoder changes.
+    // Only the writes since the last submit are outstanding on watched
+    // pool mappings. Re-sending the whole shadow can overwrite GPU data
+    // and push an otherwise small batch past the bulk transport limit.
+    bool flushed = false;
+#if VBOXGPU_PERF_DIRTY_TRACK
+    if (g_icd.videoWindowsEnabled) {
+        auto it = g_icd.memoryShadows.find(memId);
+        if (it != g_icd.memoryShadows.end() && it->second.ptr &&
+            g_icd.shadowPool.contains(it->second.ptr) &&
+            it->second.size <= VBOXGPU_DIRTY_TRACK_SIZE_LIMIT) {
+            g_icd.flushMappedMemory();
+            flushed = true;
+        }
+    }
+#endif
     std::lock_guard<std::timed_mutex> lock(g_icd.mappedMutex);
     MappedOwnerScope _mlo(MM_UNMAP_MEM);
     for (auto it = g_icd.mappedRegions.begin(); it != g_icd.mappedRegions.end(); ++it) {
         if (it->memoryId == memId) {
             // Send shadow data to host before removing the mapping record
             // (shadow buffer itself stays alive in memoryShadows — not freed here)
-            g_icd.encoder.cmdWriteMemory(memId, it->offset, (uint32_t)it->size, it->ptr);
+            if (!flushed) g_icd.encoder.cmdWriteMemory(memId, it->offset, (uint32_t)it->size, it->ptr);
             g_icd.mappedRegions.erase(it);
             break;
         }
@@ -3411,6 +3738,36 @@ static uint32_t formatBlockSize(VkFormat fmt);
 // Only the fields supported by cmdCreateImage go on the wire. The host builds
 // the same VkImageCreateInfo for both paths, including its mutable-format flag.
 // Caller holds encoder.mutex_ throughout. recvLoop never needs it.
+// Private, optional DXVK bridge. Frame writes follow all earlier Vulkan submissions.
+extern "C" __declspec(dllexport) HRESULT WINAPI VBoxVideo1(void* bytes,uint32_t length,vdv::Result* out) {
+    ENC_LOCK;
+    if(!g_icd.videoEnabled || g_icd.deviceLost_)return E_NOTIMPL;
+    if(!bytes || !out || length<sizeof(vdv::Header) || length>vdv::maxPacket)return E_INVALIDARG;
+    vdv::Header h;
+    memcpy(&h,bytes,sizeof(h));
+    if(h.magic!=vdv::tag || h.op>vdv::drain)return E_INVALIDARG;
+    auto start=rtNowUs();
+    h.serial=++g_icd.querySerial_;
+    memcpy(bytes,&h,sizeof(h));
+    if((h.op==vdv::frame || h.op==vdv::promote || h.op==vdv::release || h.op==vdv::acquire || h.op==vdv::drain) && g_icd.encoder.size() && !g_icd.sendBatchLocked(false))return E_FAIL;
+    if(!g_icd.transport.send(static_cast<const uint8_t*>(bytes),length)){
+        g_icd.triggerDeviceLost("video send failed");return E_FAIL;
+    }
+    std::unique_lock<std::mutex> lock(g_icd.allocMutex_);
+    if(!g_icd.allocCV_.wait_for(lock,std::chrono::seconds(10),[&]{
+        return g_icd.deviceLost_ || g_icd.videoReply_.serial==h.serial;
+    }) || g_icd.deviceLost_){
+        lock.unlock();g_icd.triggerDeviceLost("video timeout");return E_FAIL;
+    }
+    *out=g_icd.videoReply_;
+    lock.unlock();
+    auto end=rtNowUs();
+    vt.rpc[h.op]+=end-start;
+    ++vt.calls[h.op];
+    vt.report(end);
+    return out->status;
+}
+
 static VkResult queryImageLocked(const VkImageCreateInfo& ci, VkMemoryRequirements& req) {
     req = {};
     if (g_icd.deviceLost_) return VK_ERROR_DEVICE_LOST;
@@ -3540,11 +3897,11 @@ static void VKAPI_CALL icd_vkDestroyDescriptorSetLayout(VkDevice, VkDescriptorSe
     g_icd.encoder.cmdDestroyDescriptorSetLayout(1, (uint64_t)v);
 }
 
-static VkResult VKAPI_CALL icd_vkCreateDescriptorPool(VkDevice, const VkDescriptorPoolCreateInfo* pInfo, const VkAllocationCallbacks*, VkDescriptorPool* p) {
+static VkResult VKAPI_CALL icd_vkCreateDescriptorPool(VkDevice device, const VkDescriptorPoolCreateInfo* pInfo, const VkAllocationCallbacks*, VkDescriptorPool* p) {
     uint64_t id = g_icd.handles.alloc();
     *p = (VkDescriptorPool)id;
     ENC_LOCK;
-    g_icd.descriptorPoolIds_.insert(id);
+    g_icd.descriptorPoolOwners_.emplace(id, toId(device));
     // Disabled for general Vulkan apps: reserving extra sets changes pool pressure.
     const char* batch = getenv("VBOXGPU_DXVK_BATCH");
     auto sets = pInfo->maxSets;
@@ -3569,7 +3926,7 @@ static void VKAPI_CALL icd_vkDestroyDescriptorPool(VkDevice, VkDescriptorPool v,
     uint64_t poolId = (uint64_t)v;
     ENC_LOCK;
     g_icd.batchPools.erase(poolId);
-    g_icd.descriptorPoolIds_.erase(poolId);
+    g_icd.descriptorPoolOwners_.erase(poolId);
     {
         // Pool destruction invalidates all sets allocated from it. Clear the
         // diagnostic map to avoid unbounded growth over a long session.
@@ -4110,6 +4467,60 @@ static void VKAPI_CALL icd_vkCmdCopyBufferToImage(VkCommandBuffer cb, VkBuffer b
             iOX.data(), iOY.data(), iOZ.data(), iEW.data(), iEH.data(), iED.data());
     }
 }
+template<class Region>
+static void copyDownloads(VkCommandBuffer cb, VkImage src, VkImageLayout layout,
+                          VkBuffer dst, uint32_t count, const Region* regions) {
+    ENC_LOCK;
+    auto& w=g_icd.encoder.w_;
+    for (uint32_t i=0;i<count;i++) {
+        const auto& r=regions[i];
+        auto sub=r.imageSubresource;
+        if (r.imageExtent.depth!=1 || r.imageOffset.z || sub.layerCount!=1 ||
+            (sub.aspectMask!=VK_IMAGE_ASPECT_COLOR_BIT &&
+             !(g_icd.videoEnabled && (sub.aspectMask==VK_IMAGE_ASPECT_PLANE_0_BIT || sub.aspectMask==VK_IMAGE_ASPECT_PLANE_1_BIT)))) {
+            g_icd.triggerDeviceLost("unsupported staging download subresource");
+            return;
+        }
+        // Cloud playback also reads a full resolution BGRA staging image.
+        // Keep the existing 12 MiB color-command bound. A UHD BGRA frame
+        // fits the video reply (32 MiB) even at the LZ4 expansion bound.
+        const uint32_t width = r.imageExtent.width, height = r.imageExtent.height;
+        uint32_t rows = height;
+        const auto fmt = g_icd.imageFormats.find((uint64_t)src);
+        const uint32_t pitch = r.bufferRowLength ? r.bufferRowLength : width;
+        if (g_icd.videoEnabled && sub.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT &&
+            fmt != g_icd.imageFormats.end() && fmt->second >= VK_FORMAT_R8G8B8A8_UNORM &&
+            fmt->second <= VK_FORMAT_B8G8R8A8_SRGB && width && width <= 16384 &&
+            height && uint64_t(width)*height <= 3840ull*2160 && height <= 16384 &&
+            pitch >= width && pitch <= 65536 && r.imageOffset.y >= 0 && r.imageOffset.y <= 16384 &&
+            r.bufferOffset <= UINT64_MAX - uint64_t(pitch)*4*height) {
+            rows = (12u << 20) / (width * 4);
+            if (rows < height) {
+                static std::atomic<unsigned> traces{0};
+                if (traces.fetch_add(1) < 3)
+                    icdDbg(("[ICD] Tiled BGRA download " + std::to_string(width) + "x" +
+                            std::to_string(height) + " rows=" + std::to_string(rows)).c_str());
+            }
+        }
+        uint32_t y = 0;
+        do {
+            const uint32_t n = std::min(rows, height-y);
+            auto off=w.beginCommand(VN_CMD_BRIDGE_CopyImageToBuffer);
+            w.writeU64(toId(cb)); w.writeU64((uint64_t)src); w.writeU64((uint64_t)dst);
+            w.writeU32(layout); w.writeU64(r.bufferOffset + uint64_t(y)*pitch*4); w.writeU32(r.bufferRowLength);
+            w.writeU32(sub.mipLevel); w.writeU32(sub.baseArrayLayer);
+            w.writeI32(r.imageOffset.x); w.writeI32(r.imageOffset.y + int32_t(y));
+            w.writeU32(width); w.writeU32(n);
+            if(sub.aspectMask!=VK_IMAGE_ASPECT_COLOR_BIT) w.writeU32(sub.aspectMask);
+            w.endCommand(off);
+            y += n;
+        } while (y < height);
+        g_icd.downloadCBs_.insert(toId(cb));
+    }
+}
+static void VKAPI_CALL icd_vkCmdCopyImageToBuffer2(VkCommandBuffer cb, const VkCopyImageToBufferInfo2* v) {
+    copyDownloads(cb,v->srcImage,v->srcImageLayout,v->dstBuffer,v->regionCount,v->pRegions);
+}
 // vkCmdCopyImage2 / vkCmdCopyImage2KHR (Vulkan 1.3)
 static void VKAPI_CALL icd_vkCmdCopyImage2(VkCommandBuffer cb, const VkCopyImageInfo2* pInfo) {
     static int ci2Log = 0;
@@ -4221,7 +4632,9 @@ static void VKAPI_CALL icd_vkCmdBlitImage2(VkCommandBuffer cb, const VkBlitImage
     g_icd.encoder.w_.endCommand(off);
 }
 
-static void VKAPI_CALL icd_vkCmdCopyImageToBuffer(VkCommandBuffer, VkImage, VkImageLayout, VkBuffer, uint32_t, const VkBufferImageCopy*) {}
+static void VKAPI_CALL icd_vkCmdCopyImageToBuffer(VkCommandBuffer cb, VkImage src, VkImageLayout layout, VkBuffer dst, uint32_t count, const VkBufferImageCopy* r) {
+    copyDownloads(cb,src,layout,dst,count,r);
+}
 // The legacy wire uses 32-bit flags. Conservatively widen sync2-only bits
 // instead of losing COPY, shader sampled/storage reads and storage writes.
 static uint32_t legacyStages(uint64_t stages) {
@@ -4448,6 +4861,13 @@ static VkResult VKAPI_CALL icd_vkGetPhysicalDeviceImageFormatProperties(VkPhysic
 
 static VkResult VKAPI_CALL icd_vkGetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice pd,
     const VkPhysicalDeviceImageFormatInfo2* pInfo, VkImageFormatProperties2* p) {
+    for(auto ext=static_cast<const VkBaseInStructure*>(pInfo->pNext);ext;ext=ext->pNext){
+        if(ext->sType==VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO &&
+           reinterpret_cast<const VkPhysicalDeviceExternalImageFormatInfo*>(ext)->handleType){
+            p->imageFormatProperties={};
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+    }
     return icd_vkGetPhysicalDeviceImageFormatProperties(pd, pInfo->format, pInfo->type,
         pInfo->tiling, pInfo->usage, pInfo->flags, &p->imageFormatProperties);
 }
@@ -4458,14 +4878,15 @@ static void VKAPI_CALL icd_vkInvalidateMappedMemoryRanges() {}
 // --- Additional stubs DXVK queries ---
 
 static void VKAPI_CALL icd_vkGetPhysicalDeviceExternalSemaphoreProperties(VkPhysicalDevice, const VkPhysicalDeviceExternalSemaphoreInfo*, VkExternalSemaphoreProperties* p) {
-    memset(p, 0, sizeof(*p));
-    p->sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES;
+    p->exportFromImportedHandleTypes=0;
+    p->compatibleHandleTypes=0;
+    p->externalSemaphoreFeatures=0;
 }
 
 static void VKAPI_CALL icd_vkGetPhysicalDeviceSparseImageFormatProperties2(VkPhysicalDevice, const VkPhysicalDeviceSparseImageFormatInfo2*, uint32_t* pCount, VkSparseImageFormatProperties2*) { *pCount = 0; }
 
-static VkResult VKAPI_CALL icd_vkGetPhysicalDeviceSurfaceCapabilities2KHR(VkPhysicalDevice pd, const VkPhysicalDeviceSurfaceInfo2KHR*, VkSurfaceCapabilities2KHR* p) {
-    return icd_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, VK_NULL_HANDLE, &p->surfaceCapabilities);
+static VkResult VKAPI_CALL icd_vkGetPhysicalDeviceSurfaceCapabilities2KHR(VkPhysicalDevice pd, const VkPhysicalDeviceSurfaceInfo2KHR* info, VkSurfaceCapabilities2KHR* p) {
+    return icd_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, info ? info->surface : VK_NULL_HANDLE, &p->surfaceCapabilities);
 }
 
 static VkResult VKAPI_CALL icd_vkGetPhysicalDeviceSurfaceFormats2KHR(VkPhysicalDevice, const VkPhysicalDeviceSurfaceInfo2KHR*, uint32_t* pCount, VkSurfaceFormat2KHR* p) {
@@ -4738,6 +5159,8 @@ static const FuncEntry g_funcTable[] = {
     {"vkCmdCopyBufferToImage2", (PFN_vkVoidFunction)icd_vkCmdCopyBufferToImage2},
     {"vkCmdCopyBufferToImage2KHR", (PFN_vkVoidFunction)icd_vkCmdCopyBufferToImage2},
     ENTRY(vkCmdCopyImageToBuffer),
+    ENTRY(vkCmdCopyImageToBuffer2),
+    {"vkCmdCopyImageToBuffer2KHR", (PFN_vkVoidFunction)icd_vkCmdCopyImageToBuffer2},
     ENTRY(vkCmdPipelineBarrier),
     ENTRY(vkCmdPipelineBarrier2),
     {"vkCmdPipelineBarrier2KHR", (PFN_vkVoidFunction)icd_vkCmdPipelineBarrier2},

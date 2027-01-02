@@ -23,6 +23,7 @@
 #include <condition_variable>
 #include <atomic>
 #include <queue>
+#include <memory>
 
 // The decoder maintains a mapping from stream handle IDs to real Vulkan objects.
 // Swapchain is managed by the host (not a real Venus concept).
@@ -58,6 +59,33 @@ public:
     // Live server only. Replay and ordinary sessions keep the same readback path.
     std::function<bool(const bridge::OverlayFrame&, VkImage, VkFormat, VkExtent2D)> overlayPresent;
     bool lowLatency_ = false; // immutable once the live session starts
+
+    // The DXVK constructor may promote a fresh image before creating any views.
+    std::unordered_map<uint64_t,VkImageCreateInfo> freshImages;
+    std::unordered_map<uint64_t,std::shared_ptr<void>> externalOwners;
+    bool scopedSwapImages = false;
+    std::unordered_map<uint64_t, uint64_t> swapViewImages;
+    bool traceShares=getenv("VBOXGPU_VIDEO_TRACE")!=nullptr;
+    std::unordered_map<uint64_t,uint64_t> sharedViews;
+    unsigned traceCount=0;
+    void traceAccess(const char* action,uint64_t id,bool view=true);
+    bool promoteImage(uint64_t id, VkImage image, const std::shared_ptr<void>& owner) {
+        auto it=images_.find(id);
+        if(it==images_.end() || !freshImages.count(id) || externalOwners.count(id))return false;
+        externalOwners.emplace(id,owner);
+        freshImages.erase(id);
+        auto old=it->second;
+        it->second=image;
+        pendingDestroys_.push_back([this,old]{vkDestroyImage(device_,old,nullptr);});
+        return true;
+    }
+    VkImage videoTarget(uint64_t id, uint32_t w, uint32_t h, uint32_t layers, VkFormat fmt) {
+        auto v=videoImages.find(id);
+        if(v==videoImages.end() || !v->second.bound || v->second.layers!=layers ||
+           imageFormats_.at(id)!=fmt || imageSizes_.at(id).width!=w || imageSizes_.at(id).height!=h)
+            return VK_NULL_HANDLE;
+        return images_.at(id);
+    }
 
     // Execute all commands in the stream. Returns false on error.
     bool execute(const uint8_t* data, size_t size);
@@ -213,7 +241,7 @@ private:
     template<typename T>
     T lookup(const std::unordered_map<uint64_t, T>& map, uint64_t id) {
         auto it = map.find(id);
-        if (it == map.end()) return VK_NULL_HANDLE;
+        if (it == map.end()) return T{};
         return it->second;
     }
 
@@ -233,6 +261,8 @@ private:
     std::unordered_map<uint64_t, VkBuffer> buffers_;
     std::unordered_map<uint64_t, VkImage> images_;
     std::unordered_map<uint64_t, VkFormat> imageFormats_; // image ID → format
+    struct VideoImage { uint32_t layers; bool bound; };
+    std::unordered_map<uint64_t,VideoImage> videoImages;
     std::unordered_map<uint64_t, VkExtent2D> imageSizes_; // image ID → width/height
     std::unordered_map<uint64_t, VkImageLayout> imageLayouts_; // image ID → current layout on host
     std::unordered_map<uint64_t, VkDeviceMemory> deviceMemories_;
@@ -295,7 +325,7 @@ private:
 
     // Deferred destroy: collect during batch, execute after GPU is idle
     std::vector<std::function<void()>> pendingDestroys_;
-    void flushPendingDestroys();
+    void flushPendingDestroys(bool drain=false);
 
     // Double-buffered frame readback infrastructure
     // Slot rbCur_ receives this frame's GPU copy (submitted async, no wait).
@@ -356,6 +386,13 @@ private:
     std::unordered_set<uint64_t> semPendingSignal_; // stream semaphore IDs
 
 public:
+    std::unordered_map<uint64_t, uint64_t> downloadBufferSizes;
+    std::unordered_map<uint64_t, std::vector<BridgeDownload>> cbDownloads;
+    std::vector<BridgeDownload> submittedDownloads;
+    std::vector<std::vector<uint8_t>> downloadPackets;
+    void downloadCommand(VnStreamReader& r, uint32_t cmdSize);
+    bool finishDownloads();
+
     // BDA query results: accumulated during execute(), consumed by server
     struct BdaResult { uint64_t bufferId; uint64_t address; };
     std::vector<BdaResult> pendingBdaResults_;

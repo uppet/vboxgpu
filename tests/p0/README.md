@@ -2,6 +2,8 @@
 
 目标是验证 Win7 SP1 进程的 D3D11 设备、绘制、回传、窗口尺寸和异常路径。GPU 指令仍由 Host 上的 Vulkan 驱动执行。不能用此结果证明原生 Win7 WDDM、特定显卡驱动、跨进程共享纹理或整套 D3D11 API 兼容。
 
+夸克独立播放器的硬件解码实验见 [D3D11 视频回归](video.md)，包括 DXVK 补丁、三种码流逐帧验证和共享纹理限制。
+
 ## 在这台 Windows Host 上重跑
 
 在有 CMake、Git、VS 2022、Windows SDK 和 Vulkan SDK 的 Windows 开发终端中执行。请用原生 Windows Python 3.10+。先登录 w7，保持桌面解锁、英文输入法、屏幕至少 1920×1080，运行期间留出虚拟机键盘。自动模式通过 VirtualBox 给来宾发送 Win+R 和测试命令。加 --manual 可以改成自己在来宾中执行控制台显示的命令，每一轮的临时路径都不同。

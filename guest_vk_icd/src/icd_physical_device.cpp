@@ -141,9 +141,9 @@ void IcdState::initDefaults() {
         "VK_KHR_maintenance6", "VK_KHR_maintenance7",
         "VK_KHR_create_renderpass2", "VK_KHR_image_format_list",
         "VK_KHR_sampler_mirror_clamp_to_edge", "VK_KHR_driver_properties",
-        "VK_KHR_external_memory_win32", "VK_KHR_external_semaphore_win32",
+        // No Win32 external handle export/import across VM boundaries.
         "VK_KHR_load_store_op_none", "VK_KHR_present_id", "VK_KHR_present_wait",
-        "VK_KHR_swapchain_mutable_format", "VK_KHR_win32_keyed_mutex",
+        "VK_KHR_swapchain_mutable_format",
         // "VK_KHR_buffer_device_address",  // disabled: guest/host BDA mismatch, DXVK falls back to descriptors
         "VK_KHR_dynamic_rendering",
         "VK_KHR_depth_stencil_resolve", "VK_KHR_timeline_semaphore",

@@ -1,5 +1,6 @@
 #include "client_session.h"
 #include "host_overlay.h"
+#include "video_session.h"
 #include <lz4.h>
 #include <dwmapi.h>
 #pragma comment(lib, "dwmapi.lib")
@@ -180,8 +181,10 @@ void ClientSession::workerLoop() {
     std::vector<uint8_t> recvBuf(BUF_SIZE);
     std::vector<uint8_t> sendBuf;
 
+    std::vector<uint8_t> packed;
     BulkChannel bulk;
-    bool negotiated = false;
+    bool negotiated = false,videoEnabled=false;
+    VideoSession video(vk_,decoder_);
     int fpsFrameCount = 0;
     auto fpsLastTime = std::chrono::steady_clock::now();
 
@@ -192,6 +195,15 @@ void ClientSession::workerLoop() {
         if (!bulk.recv(clientSock_, recvBuf.data(), recvBuf.size(), bytesRead)) {
             fprintf(stderr, "[Session %d] Client disconnected.\n", id_);
             break;
+        }
+        if(videoEnabled && bytesRead>8 && !memcmp(recvBuf.data(),&vdv::packedBatch,4)){
+            uint32_t raw=0;
+            memcpy(&raw,recvBuf.data()+4,4);
+            if(raw>recvBuf.size() || raw<=bytesRead || bytesRead>(40u<<20))break;
+            packed.assign(recvBuf.begin()+8,recvBuf.begin()+bytesRead);
+            if(LZ4_decompress_safe(reinterpret_cast<const char*>(packed.data()),
+                 reinterpret_cast<char*>(recvBuf.data()),int(packed.size()),int(raw))!=int(raw))break;
+            bytesRead=raw;
         }
         const auto frameLen = bytesRead;
         if (frameLen == 4 && !memcmp(recvBuf.data(), &BulkChannel::hello, 4)) {
@@ -206,13 +218,15 @@ void ClientSession::workerLoop() {
             continue;
         }
         if (!negotiated && frameLen == sizeof(bridge::hello) &&
-            memcmp(recvBuf.data(), &bridge::hello, sizeof(bridge::hello)) == 0) {
+            (!memcmp(recvBuf.data(), &bridge::hello, 4) || !memcmp(recvBuf.data(), &vdv::hello, 4))) {
+            videoEnabled=!memcmp(recvBuf.data(),&vdv::hello,4) && getenv("VBOXGPU_LOOPBACK_ONLY") && getenv("VBOXGPU_VIDEO");
+            decoder_.scopedSwapImages = videoEnabled;
             VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
             VkPhysicalDeviceProperties2 info{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
             info.pNext = &driver;
             vkGetPhysicalDeviceProperties2(physDevice_, &info);
             const auto& p = info.properties;
-            bridge::Adapter a{bridge::hello, p.vendorID, p.deviceID, uint32_t(p.deviceType),
+            bridge::Adapter a{videoEnabled?vdv::hello:bridge::hello, p.vendorID, p.deviceID, uint32_t(p.deviceType),
                               p.driverVersion, uint32_t(driver.driverID), p.apiVersion};
             memcpy(a.name, p.deviceName, sizeof(a.name));
             for (uint32_t i = 0; i < 7; ++i) {
@@ -225,6 +239,15 @@ void ClientSession::workerLoop() {
             fprintf(stderr, "[Bridge] %s vendor=%04x device=%04x driver=%u\n",
                     a.name, a.vendor, a.device, a.driverId);
             if (!tcp_send_framed(clientSock_, reinterpret_cast<const uint8_t*>(&a), sizeof(a))) break;
+            continue;
+        }
+
+        if(videoEnabled && frameLen>=sizeof(vdv::Header) && !memcmp(recvBuf.data(),&vdv::tag,4)) {
+            vdv::Result result;
+            try { result.status=video.run(recvBuf.data(),frameLen,result); }
+            catch(const std::bad_alloc&) {result.status=E_OUTOFMEMORY;}
+            if(FAILED(result.status))fprintf(stderr,"[Video] op=%u failed %08x len=%zu\n",recvBuf[8],unsigned(result.status),size_t(frameLen));
+            if(!bulk.send(clientSock_,reinterpret_cast<const uint8_t*>(&result),sizeof(result)))break;
             continue;
         }
 
@@ -393,6 +416,27 @@ void ClientSession::workerLoop() {
         }
 
         // Send framed response — do this BEFORE readback wait (Method-A pipeline)
+        // Bulk slots require one response per request. Prefix the ordinary
+        // reply with length-delimited downloads from this submission only.
+        size_t prefix=0;
+        for (const auto& pkt : decoder_.downloadPackets) prefix+=sizeof(uint32_t)*2+pkt.size();
+        if (prefix) {
+            if (prefix+payloadSize > ((videoEnabled?32u:16u)<<20)) {
+                fprintf(stderr,"[Download] reply exceeds guest receive limit\n");
+                break;
+            }
+            if (sendBuf.size()<payloadSize+prefix) sendBuf.resize(payloadSize+prefix);
+            memmove(sendBuf.data()+prefix,sendBuf.data(),payloadSize);
+            size_t pos=0;
+            for (const auto& pkt : decoder_.downloadPackets) {
+                uint32_t len=uint32_t(pkt.size());
+                memcpy(sendBuf.data()+pos,&BridgeDownload::tag,4);
+                memcpy(sendBuf.data()+pos+4,&len,4);
+                memcpy(sendBuf.data()+pos+8,pkt.data(),len);
+                pos+=8+len;
+            }
+            payloadSize+=prefix;
+        }
         if (!bulk.send(clientSock_, sendBuf.data(), payloadSize)) {
             fprintf(stderr, "[Session %d] Send failed.\n", id_);
             break;
@@ -435,6 +479,7 @@ void ClientSession::workerLoop() {
     if (dbgRecordFile_) { fclose(dbgRecordFile_); dbgRecordFile_ = nullptr; }
     decoder_.overlayPresent = {};
     overlay.stop();
+    video.close();
     decoder_.cleanup();
     if (clientSock_ != INVALID_SOCKET) {
         closesocket(clientSock_);

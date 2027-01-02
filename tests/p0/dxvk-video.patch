@@ -1,0 +1,631 @@
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index 96337ed..571e3ae 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -3,6 +3,7 @@
+ #include "d3d11_device.h"
+ #include "d3d11_fence.h"
+ #include "d3d11_texture.h"
++#include "vbox_video.h"
+ 
+ #include "../util/util_win32_compat.h"
+ 
+@@ -20,7 +21,9 @@ namespace dxvk {
+     m_submissionFence(new sync::CallbackFence()),
+     m_flushTracker(GetMaxFlushType(pParent, Device)),
+     m_stagingBufferFence(new sync::Fence(0)),
+-    m_multithread(this, false, pParent->GetOptions()->enableContextLock),
++    // The player polls GetData on one thread while its video and render
++    // threads dispatch chunks on this same immediate context.
++    m_multithread(this, false, pParent->GetOptions()->enableContextLock || vb::bridge()),
+     m_videoContext(this, Device),
+     m_destructionNotifier(this) {
+     EmitCs([
+@@ -170,6 +173,13 @@ namespace dxvk {
+       m_flushReason = "Explicit Flush";
+ 
+     ExecuteFlush(GpuFlushType::ExplicitFlush, nullptr, true);
++    if(vb::activeLegacy.load() && !vb::localCompositor()){
++      SynchronizeCsThread(DxvkCsThread::SynchronizeAll);
++      m_device->waitForIdle();
++      vdv::Share q;q.h.op=vdv::drain;
++      vdv::Result r;
++      vb::rpc(q,r);
++    }
+   }
+ 
+ 
+diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
+index ab88cf5..5e26f08 100644
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -28,6 +28,7 @@
+ #include "d3d11_swapchain.h"
+ #include "d3d11_texture.h"
+ #include "d3d11_video.h"
++#include "vbox_video.h"
+ 
+ #include "../wsi/wsi_window.h"
+ 
+@@ -1445,6 +1446,8 @@ namespace dxvk {
+           void**      ppResource) {
+     InitReturnPtr(ppResource);
+ 
++    if(vb::bridge() && (uintptr_t(hResource)&0xc0000000)==0x40000000)
++      return vb::open(this,uint32_t(uintptr_t(hResource)),ReturnedInterface,ppResource);
+     if (!(reinterpret_cast<uintptr_t>(hResource) & 0xc0000000)) {
+       Logger::warn("D3D11Device::OpenSharedResource: Invalid shared handle type");
+       return E_INVALIDARG;
+@@ -1532,6 +1535,13 @@ namespace dxvk {
+           void**      ppResource) {
+     InitReturnPtr(ppResource);
+ 
++    if(vb::bridge()){
++      auto p=static_cast<const uint32_t*>(MapViewOfFile(hResource,FILE_MAP_READ,0,0,8));
++      if(!p)return E_INVALIDARG;
++      uint32_t token=p[0]==0x31534756?p[1]:0;
++      UnmapViewOfFile(p);
++      return token?vb::open(this,token,ReturnedInterface,ppResource):E_INVALIDARG;
++    }
+     if (reinterpret_cast<uintptr_t>(hResource) & 0xc0000000) {
+       Logger::warn("D3D11Device::OpenSharedResource1: Invalid shared handle type");
+       return E_INVALIDARG;
+@@ -3286,12 +3296,15 @@ namespace dxvk {
+     const D3D11_VIDEO_DECODER_DESC*                     pVideoDesc,
+     const D3D11_VIDEO_DECODER_CONFIG*                   pConfig,
+           ID3D11VideoDecoder**                          ppDecoder) {
+-    static bool s_errorShown = false;
+-
+-    if (!std::exchange(s_errorShown, true))
+-      Logger::warn("D3D11VideoDevice::CreateVideoDecoder: Stub");
+-
+-    return E_NOTIMPL;
++    if(!ppDecoder||!pVideoDesc||!pConfig)return E_INVALIDARG;
++    *ppDecoder=nullptr;
++    vdv::Packet q;q.h.op=vdv::create;q.desc=*pVideoDesc;q.cfg=*pConfig;
++    vdv::Result r;
++    auto hr=vb::rpc(q,r);
++    if(FAILED(hr))return hr;
++    q.h.id=r.value;
++    *ppDecoder=ref(new vb::Decoder(m_device,q));
++    return S_OK;
+   }
+ 
+ 
+@@ -3332,12 +3345,19 @@ namespace dxvk {
+           ID3D11Resource*                               pResource,
+     const D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC*         pDesc,
+           ID3D11VideoDecoderOutputView**                ppVDOVView) {
+-    static bool s_errorShown = false;
+-
+-    if (!std::exchange(s_errorShown, true))
+-      Logger::warn("D3D11VideoDevice::CreateVideoDecoderOutputView: Stub");
+-
+-    return E_NOTIMPL;
++    if(!pResource||!pDesc||pDesc->ViewDimension!=D3D11_VDOV_DIMENSION_TEXTURE2D)return E_INVALIDARG;
++    D3D11_RESOURCE_DIMENSION dim;
++    pResource->GetType(&dim);
++    if(dim!=D3D11_RESOURCE_DIMENSION_TEXTURE2D)return E_INVALIDARG;
++    auto tex=GetCommonTexture(pResource);
++    auto d=tex->Desc();
++    int c=vdv::codec(pDesc->DecodeProfile);
++    if(c<0 || !tex->GetImage() || !(d->BindFlags&D3D11_BIND_DECODER) || d->MipLevels!=1 ||
++        d->ArraySize>vdv::maxLayers || pDesc->Texture2D.ArraySlice>=d->ArraySize ||
++        d->Format!=(c==2?DXGI_FORMAT_P010:DXGI_FORMAT_NV12))return E_INVALIDARG;
++    if(!ppVDOVView)return S_FALSE;
++    *ppVDOVView=ref(new vb::Output(m_device,pResource,*pDesc));
++    return S_OK;
+   }
+ 
+ 
+@@ -3385,24 +3405,18 @@ namespace dxvk {
+ 
+ 
+   UINT STDMETHODCALLTYPE D3D11VideoDevice::GetVideoDecoderProfileCount() {
+-    static bool s_errorShown = false;
+-
+-    if (!std::exchange(s_errorShown, true))
+-      Logger::warn("D3D11VideoDevice::GetVideoDecoderProfileCount: Stub");
+-
+-    return 0;
++    auto mask=vb::mask();
++    return (mask&1)+((mask>>1)&1)+((mask>>2)&1);
+   }
+ 
+ 
+   HRESULT STDMETHODCALLTYPE D3D11VideoDevice::GetVideoDecoderProfile(
+           UINT                                          Index,
+           GUID*                                         pDecoderProfile) {
+-    static bool s_errorShown = false;
+-
+-    if (!std::exchange(s_errorShown, true))
+-      Logger::warn("D3D11VideoDevice::GetVideoDecoderProfile: Stub");
+-
+-    return E_NOTIMPL;
++    if(!pDecoderProfile)return E_INVALIDARG;
++    auto mask=vb::mask();
++    for(UINT i=0;i<3;i++)if((mask&(1u<<i)) && Index--==0){*pDecoderProfile=vdv::codecs[i];return S_OK;}
++    return E_INVALIDARG;
+   }
+ 
+ 
+@@ -3410,29 +3424,17 @@ namespace dxvk {
+     const GUID*                                         pDecoderProfile,
+           DXGI_FORMAT                                   Format,
+           BOOL*                                         pSupported) {
+-    static bool s_errorShown = false;
+-
+-    if (!std::exchange(s_errorShown, true))
+-      Logger::warn("D3D11VideoDevice::CheckVideoDecoderFormat: Stub");
+-
+-    return E_NOTIMPL;
++    if(!pDecoderProfile||!pSupported)return E_INVALIDARG;
++    int c=vdv::codec(*pDecoderProfile);
++    *pSupported=c>=0 && (vb::mask()&(1u<<c)) && Format==(c==2?DXGI_FORMAT_P010:DXGI_FORMAT_NV12);
++    return S_OK;
+   }
+ 
+ 
+   HRESULT STDMETHODCALLTYPE D3D11VideoDevice::GetVideoDecoderConfigCount(
+     const D3D11_VIDEO_DECODER_DESC*                     pDesc,
+           UINT*                                         pCount) {
+-    static bool s_errorShown = false;
+-
+-    if (!std::exchange(s_errorShown, true))
+-      Logger::warn("D3D11VideoDevice::GetVideoDecoderConfigCount: Stub");
+-
+-    if (!pCount)
+-      return E_INVALIDARG;
+-
+-    *pCount = 0;
+-
+-    return S_OK;
++    return pCount?vb::cfg(pDesc,pCount,nullptr):E_INVALIDARG;
+   }
+ 
+ 
+@@ -3440,12 +3442,10 @@ namespace dxvk {
+     const D3D11_VIDEO_DECODER_DESC*                     pDesc,
+           UINT                                          Index,
+           D3D11_VIDEO_DECODER_CONFIG*                   pConfig) {
+-    static bool s_errorShown = false;
+-
+-    if (!std::exchange(s_errorShown, true))
+-      Logger::warn("D3D11VideoDevice::GetVideoDecoderConfig: Stub");
+-
+-    return E_NOTIMPL;
++    if(Index||!pConfig)return E_INVALIDARG;
++    UINT count=0;
++    HRESULT hr=vb::cfg(pDesc,&count,pConfig);
++    return FAILED(hr)?hr:(count?S_OK:E_INVALIDARG);
+   }
+ 
+ 
+diff --git a/src/d3d11/d3d11_resource.cpp b/src/d3d11/d3d11_resource.cpp
+index 8f2bc99..03864b5 100644
+--- a/src/d3d11/d3d11_resource.cpp
++++ b/src/d3d11/d3d11_resource.cpp
+@@ -3,6 +3,7 @@
+ #include "d3d11_resource.h"
+ #include "d3d11_context_imm.h"
+ #include "d3d11_device.h"
++#include "vbox_video.h"
+ 
+ #include "../util/util_win32_compat.h"
+ #include "../util/util_shared_res.h"
+@@ -84,6 +85,7 @@ namespace dxvk {
+     D3D11CommonTexture* texture = GetCommonTexture(m_resource);
+     Rc<DxvkDevice> dxvkDevice = m_device->GetDXVKDevice();
+ 
++    if(texture->VBoxToken())return vb::sync(texture,false,Key,dwMilliseconds);
+     auto keyedMutex = texture->GetImage()->getKeyedMutex();
+     if (keyedMutex)
+       return keyedMutex->AcquireSync(Key, dwMilliseconds);
+@@ -127,6 +129,13 @@ namespace dxvk {
+     }
+ 
+     auto keyedMutex = texture->GetImage()->getKeyedMutex();
++    if(texture->VBoxToken()){
++        auto ctx=m_device->GetContext();
++        ctx->Flush();
++        ctx->SynchronizeCsThread(DxvkCsThread::SynchronizeAll);
++        dxvkDevice->waitForResource(*texture->GetImage(), DxvkAccess::Read);
++        return vb::sync(texture,true,Key,0);
++    }
+     if (keyedMutex)
+       return keyedMutex->ReleaseSync(Key);
+ 
+@@ -232,6 +241,11 @@ namespace dxvk {
+       return S_OK;
+     }
+ 
++    if(texture->VBoxToken()){
++      *pSharedHandle=HANDLE(uintptr_t(texture->VBoxToken()));
++      return S_OK;
++    }
++    if(vb::bridge()){*pSharedHandle=nullptr;return E_INVALIDARG;}
+     D3DKMT_HANDLE global = texture->GetImage()->storage()->kmtGlobal();
+     if (global) {
+       *pSharedHandle = reinterpret_cast<HANDLE>(global);
+@@ -301,6 +315,18 @@ namespace dxvk {
+         !(texture->Desc()->MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE))
+       return E_INVALIDARG;
+ 
++    if(texture->VBoxToken()){
++      if(lpName)return E_NOTIMPL;
++      HANDLE mapping=CreateFileMappingW(INVALID_HANDLE_VALUE,const_cast<SECURITY_ATTRIBUTES*>(pAttributes),
++                                        PAGE_READWRITE,0,8,nullptr);
++      if(!mapping)return HRESULT_FROM_WIN32(GetLastError());
++      auto ptr=static_cast<uint32_t*>(MapViewOfFile(mapping,FILE_MAP_WRITE,0,0,8));
++      if(!ptr){CloseHandle(mapping);return E_FAIL;}
++      ptr[0]=0x31534756;ptr[1]=texture->VBoxToken();
++      UnmapViewOfFile(ptr);
++      *pHandle=mapping;
++      return S_OK;
++    }
+     OBJECT_ATTRIBUTES attr = { };
+     attr.Length = sizeof(attr);
+     attr.SecurityDescriptor = const_cast<SECURITY_ATTRIBUTES*>(pAttributes);
+diff --git a/src/d3d11/d3d11_texture.cpp b/src/d3d11/d3d11_texture.cpp
+index 6ea1b0e..67b99ed 100644
+--- a/src/d3d11/d3d11_texture.cpp
++++ b/src/d3d11/d3d11_texture.cpp
+@@ -2,6 +2,7 @@
+ #include "d3d11_context_imm.h"
+ #include "d3d11_gdi.h"
+ #include "d3d11_texture.h"
++#include "vbox_video.h"
+ 
+ #include "../util/util_shared_res.h"
+ #include "../util/util_win32_compat.h"
+@@ -67,6 +68,24 @@ namespace dxvk {
+       imageInfo.sharing.handle = hSharedHandle;
+     }
+ 
++    bool interop=vb::bridge() && Dimension==D3D11_RESOURCE_DIMENSION_TEXTURE2D &&
++        m_desc.MipLevels==1 && m_desc.SampleDesc.Count==1 && !vkImage &&
++        (m_desc.MiscFlags&sharingFlags) && m_desc.ArraySize==1;
++    bool compat=false;
++    if(interop && hSharedHandle==INVALID_HANDLE_VALUE &&
++       m_desc.Format==DXGI_FORMAT_B8G8R8A8_UNORM &&
++       (m_desc.MiscFlags&D3D11_RESOURCE_MISC_SHARED) &&
++       (m_desc.BindFlags&D3D11_BIND_RENDER_TARGET) &&
++       vb::localCompositor()){
++      compat=true;
++      static std::atomic<bool> shown{false};
++      if(!shown.exchange(true))Logger::info("VBoxGPU: local BGRA compositor, shared video enabled");
++    }
++    if(interop){
++      imageInfo.sharing={};
++      imageInfo.shared=true;
++      if(hSharedHandle!=INVALID_HANDLE_VALUE)imageInfo.initialLayout=VK_IMAGE_LAYOUT_GENERAL;
++    }
+     if (!pDevice->GetOptions()->disableMsaa)
+       DecodeSampleCount(m_desc.SampleDesc.Count, &imageInfo.sampleCount);
+ 
+@@ -218,7 +237,7 @@ namespace dxvk {
+     // We must keep LINEAR images in GENERAL layout, but we
+     // can choose a better layout for the image based on how
+     // it is going to be used by the game.
+-    if (imageInfo.tiling == VK_IMAGE_TILING_OPTIMAL && !isMultiPlane && imageInfo.sharing.mode == DxvkSharedHandleMode::None)
++    if (!interop && imageInfo.tiling == VK_IMAGE_TILING_OPTIMAL && !isMultiPlane && imageInfo.sharing.mode == DxvkSharedHandleMode::None)
+       imageInfo.layout = OptimizeLayout(imageInfo.usage);
+ 
+     // Check if we can actually create the image
+@@ -247,6 +266,21 @@ namespace dxvk {
+     if (m_mapMode == D3D11_COMMON_TEXTURE_MAP_MODE_DIRECT)
+       m_mapPtr = m_image->mapPtr(0);
+ 
++    if(interop && !compat){
++      vdv::Share q;
++      q.h.op=vdv::promote;
++      q.h.id=hSharedHandle==INVALID_HANDLE_VALUE?0:uint32_t(uintptr_t(hSharedHandle));
++      q.image=uint64_t(m_image->handle());
++      q.desc={m_desc.Width,m_desc.Height,m_desc.ArraySize,UINT(m_desc.Format),m_desc.BindFlags,m_desc.MiscFlags};
++      vdv::Result r;
++      HRESULT hr=vb::rpc(q,r);
++      if(SUCCEEDED(hr)){
++        m_vboxToken=r.value;
++        if(m_vboxToken && (m_desc.MiscFlags&D3D11_RESOURCE_MISC_SHARED))++vb::activeLegacy;
++      }
++      else if(q.h.id)throw DxvkError("VBoxGPU: shared import rejected");
++    }
++
+     if (imageInfo.sharing.mode == DxvkSharedHandleMode::Export) {
+       if (m_desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) {
+         try {
+@@ -263,6 +297,7 @@ namespace dxvk {
+   
+   
+   D3D11CommonTexture::~D3D11CommonTexture() {
++    if(m_vboxToken && (m_desc.MiscFlags&D3D11_RESOURCE_MISC_SHARED))--vb::activeLegacy;
+     
+   }
+   
+diff --git a/src/d3d11/d3d11_texture.h b/src/d3d11/d3d11_texture.h
+index 589603c..0a6bbfd 100644
+--- a/src/d3d11/d3d11_texture.h
++++ b/src/d3d11/d3d11_texture.h
+@@ -246,6 +246,7 @@ namespace dxvk {
+      * \brief The DXVK image
+      * \returns The DXVK image
+      */
++    uint32_t VBoxToken() const {return m_vboxToken;}
+     Rc<DxvkImage> GetImage() const {
+       return m_image;
+     }
+@@ -573,6 +574,7 @@ namespace dxvk {
+       uint64_t                    seq     = 0u;
+     };
+ 
++    uint32_t                     m_vboxToken=0;
+     ID3D11Resource*               m_interface;
+     D3D11Device*                  m_device;
+     D3D11_RESOURCE_DIMENSION      m_dimension;
+diff --git a/src/d3d11/d3d11_video.cpp b/src/d3d11/d3d11_video.cpp
+index 2a8ef95..20a423a 100644
+--- a/src/d3d11/d3d11_video.cpp
++++ b/src/d3d11/d3d11_video.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "d3d11_context_imm.h"
+ #include "d3d11_video.h"
++#include "vbox_video.h"
+ 
+ #include <d3d11_video_blit_frag.h>
+ #include <d3d11_video_blit_vert.h>
+@@ -510,24 +511,16 @@ namespace dxvk {
+           D3D11_VIDEO_DECODER_BUFFER_TYPE Type,
+           UINT*                           BufferSize,
+           void**                          ppBuffer) {
+-    static bool s_errorShown = false;
+-
+-    if (!std::exchange(s_errorShown, true))
+-      Logger::warn("D3D11VideoContext::GetDecoderBuffer: Stub");
+-
+-    return E_NOTIMPL;
++    auto lock=m_ctx->LockContext();
++    return pDecoder?static_cast<vb::Decoder*>(pDecoder)->get(Type,BufferSize,ppBuffer):E_INVALIDARG;
+   }
+ 
+ 
+   HRESULT STDMETHODCALLTYPE D3D11VideoContext::ReleaseDecoderBuffer(
+           ID3D11VideoDecoder*             pDecoder,
+           D3D11_VIDEO_DECODER_BUFFER_TYPE Type) {
+-    static bool s_errorShown = false;
+-
+-    if (!std::exchange(s_errorShown, true))
+-      Logger::warn("D3D11VideoContext::ReleaseDecoderBuffer: Stub");
+-
+-    return E_NOTIMPL;
++    auto lock=m_ctx->LockContext();
++    return pDecoder?static_cast<vb::Decoder*>(pDecoder)->releaseBuffer(Type):E_INVALIDARG;
+   }
+ 
+   HRESULT STDMETHODCALLTYPE D3D11VideoContext::DecoderBeginFrame(
+@@ -535,23 +528,16 @@ namespace dxvk {
+           ID3D11VideoDecoderOutputView*   pView,
+           UINT                            KeySize,
+     const void*                           pKey) {
+-    static bool s_errorShown = false;
+-
+-    if (!std::exchange(s_errorShown, true))
+-      Logger::warn("D3D11VideoContext::DecoderBeginFrame: Stub");
+-
+-    return E_NOTIMPL;
++    auto lock=m_ctx->LockContext();
++    if(KeySize||pKey)return E_NOTIMPL;
++    return pDecoder?static_cast<vb::Decoder*>(pDecoder)->begin(static_cast<vb::Output*>(pView)):E_INVALIDARG;
+   }
+ 
+ 
+   HRESULT STDMETHODCALLTYPE D3D11VideoContext::DecoderEndFrame(
+           ID3D11VideoDecoder*             pDecoder) {
+-    static bool s_errorShown = false;
+-
+-    if (!std::exchange(s_errorShown, true))
+-      Logger::warn("D3D11VideoContext::DecoderEndFrame: Stub");
+-
+-    return E_NOTIMPL;
++    auto lock=m_ctx->LockContext();
++    return pDecoder?static_cast<vb::Decoder*>(pDecoder)->end(m_ctx,m_device):E_INVALIDARG;
+   }
+ 
+ 
+@@ -559,12 +545,8 @@ namespace dxvk {
+           ID3D11VideoDecoder*             pDecoder,
+           UINT                            BufferCount,
+     const D3D11_VIDEO_DECODER_BUFFER_DESC* pBufferDescs) {
+-    static bool s_errorShown = false;
+-
+-    if (!std::exchange(s_errorShown, true))
+-      Logger::warn("D3D11VideoContext::SubmitDecoderBuffers: Stub");
+-
+-    return E_NOTIMPL;
++    auto lock=m_ctx->LockContext();
++    return pDecoder?static_cast<vb::Decoder*>(pDecoder)->submit(BufferCount,pBufferDescs):E_INVALIDARG;
+   }
+ 
+ 
+diff --git a/src/d3d11/vbox_video.h b/src/d3d11/vbox_video.h
+new file mode 100644
+index 0000000..4685c3f
+--- /dev/null
++++ b/src/d3d11/vbox_video.h
+@@ -0,0 +1,164 @@
++#pragma once
++#include "d3d11_texture.h"
++#define VDV_D3D11
++#include "bridge_video.h"
++
++namespace dxvk::vb {
++using namespace vdv;
++template<typename Request>
++inline HRESULT rpc(Request& q,Result& result,const std::vector<uint8_t>* body=nullptr) {
++    using Fn=HRESULT (WINAPI*)(void*,uint32_t,Result*);
++    HMODULE mod=GetModuleHandleW(L"vbox_vulkan.dll");
++    Fn fn=mod?reinterpret_cast<Fn>(GetProcAddress(mod,"VBoxVideo1")):nullptr;
++    if(!fn)return E_NOTIMPL;
++    if(!body)return fn(&q,sizeof(q),&result);
++    try {
++        std::vector<uint8_t> bytes(sizeof(q)+body->size());
++        memcpy(bytes.data(),&q,sizeof(q));
++        memcpy(bytes.data()+sizeof(q),body->data(),body->size());
++        return fn(bytes.data(),uint32_t(bytes.size()),&result);
++    } catch(const std::bad_alloc&) {return E_OUTOFMEMORY;}
++}
++inline std::atomic<uint32_t> activeLegacy{0};
++// Opt in per process tree. Match a loaded renderer by name only, without
++// loading a module or depending on private application command lines.
++inline bool localCompositor() {
++  const char* module = std::getenv("VBOXGPU_LOCAL_BGRA_MODULE");
++  return module && *module && GetModuleHandleA(module) != nullptr;
++}
++inline bool bridge(){return std::getenv("VBOXGPU_VIDEO") && GetModuleHandleW(L"vbox_vulkan.dll");}
++inline HRESULT sync(D3D11CommonTexture* tex,bool release,uint64_t key,DWORD wait){
++    Share q;
++    q.h.op=release?vdv::release:vdv::acquire;
++    q.h.id=tex->VBoxToken();
++    q.image=uint64_t(tex->GetImage()->handle());
++    q.key=key;
++    ULONGLONG start=GetTickCount64();
++    q.timeout=wait;
++    for(;;){
++        Result r;
++        HRESULT hr=rpc(q,r);
++        if(hr!=WAIT_TIMEOUT||release)return hr;
++        if(wait==INFINITE)continue;
++        auto elapsed=GetTickCount64()-start;
++        if(elapsed>=wait)return WAIT_TIMEOUT;
++        q.timeout=wait-DWORD(elapsed);
++    }
++}
++inline HRESULT open(D3D11Device* dev,uint32_t token,REFIID iid,void** out){
++    if(!out)return S_FALSE;
++    Share q;q.h.op=describe;q.h.id=token;
++    Result r;
++    auto hr=rpc(q,r);
++    if(FAILED(hr))return hr;
++    ShareDesc s;memcpy(&s,r.data,sizeof(s));
++    D3D11_COMMON_TEXTURE_DESC d{};
++    d.Width=s.width;d.Height=s.height;d.Depth=1;d.ArraySize=s.layers;d.MipLevels=1;
++    d.Format=DXGI_FORMAT(s.format);d.SampleDesc.Count=1;d.BindFlags=s.bind;d.MiscFlags=s.misc;
++    try {
++        Com<D3D11Texture2D> t=new D3D11Texture2D(dev,&d,nullptr,HANDLE(uintptr_t(token)));
++        return t->QueryInterface(iid,out);
++    }catch(const DxvkError&){return E_INVALIDARG;}
++}
++inline uint32_t mask() {
++    Packet q; q.h.op=profiles;Result r;
++    return SUCCEEDED(rpc(q,r))? r.value&7u:0;
++}
++inline HRESULT cfg(const D3D11_VIDEO_DECODER_DESC* d,UINT* count,D3D11_VIDEO_DECODER_CONFIG* out) {
++    *count=0;
++    if(!d)return E_INVALIDARG;
++    if(codec(d->Guid)<0)return S_OK;
++    Packet q;q.h.op=config;q.desc=*d;Result r;
++    HRESULT hr=rpc(q,r);
++    if(SUCCEEDED(hr) && r.value==1){
++        *count=1;
++        if(out)memcpy(out,r.data,sizeof(*out));
++    }
++    return hr;
++}
++class Output final : public D3D11DeviceChild<ID3D11VideoDecoderOutputView> {
++public:
++    Com<ID3D11Resource> resource;
++    D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC desc;
++    Output(D3D11Device* dev,ID3D11Resource* r,const D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC& d):
++        D3D11DeviceChild<ID3D11VideoDecoderOutputView>(dev),resource(r),desc(d){}
++    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid,void** out) override {
++        if(!out)return E_POINTER;
++        *out=nullptr;
++        if(riid!=__uuidof(IUnknown)&&riid!=__uuidof(ID3D11DeviceChild)&&riid!=__uuidof(ID3D11View)&&
++           riid!=__uuidof(ID3D11VideoDecoderOutputView))return E_NOINTERFACE;
++        *out=ref(this);return S_OK;
++    }
++    void STDMETHODCALLTYPE GetDesc(D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC* d) override {*d=desc;}
++    void STDMETHODCALLTYPE GetResource(ID3D11Resource** r) override {*r=ref(resource.ptr());}
++};
++class Decoder final : public D3D11DeviceChild<ID3D11VideoDecoder> {
++public:
++    Packet q;
++    Com<Output> output;
++    std::vector<uint8_t> buffers[7],body;
++    uint32_t acquired=0,ready=0;
++    Decoder(D3D11Device* dev,const Packet& req):D3D11DeviceChild<ID3D11VideoDecoder>(dev),q(req){}
++    ~Decoder(){
++        if(q.h.id){Packet drop;drop.h.op=destroy;drop.h.id=q.h.id;Result r;rpc(drop,r);}
++    }
++    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid,void** out) override {
++        if(!out)return E_POINTER;
++        *out=nullptr;
++        if(riid!=__uuidof(IUnknown)&&riid!=__uuidof(ID3D11DeviceChild)&&riid!=__uuidof(ID3D11VideoDecoder))return E_NOINTERFACE;
++        *out=ref(this);return S_OK;
++    }
++    HRESULT STDMETHODCALLTYPE GetCreationParameters(D3D11_VIDEO_DECODER_DESC* d,D3D11_VIDEO_DECODER_CONFIG* c) override {
++        if(!d||!c)return E_INVALIDARG;
++        *d=q.desc;*c=q.cfg;return S_OK;
++    }
++    HRESULT STDMETHODCALLTYPE GetDriverHandle(HANDLE* handle) override {if(handle)*handle=nullptr;return E_NOTIMPL;}
++    HRESULT begin(Output* view) {
++        if(!view || output || view->desc.DecodeProfile!=q.desc.Guid)return E_INVALIDARG;
++        auto tex=GetCommonTexture(view->resource.ptr());
++        auto d=tex->Desc();
++        if(d->Format!=q.desc.OutputFormat || d->Width-q.desc.SampleWidth>=128 || d->Height-q.desc.SampleHeight>=128)
++            return E_INVALIDARG;
++        q.width=d->Width;q.height=d->Height;
++        q.h.op=frame;q.layers=d->ArraySize;q.slice=view->desc.Texture2D.ArraySlice;
++        q.count=0;acquired=0;ready=0;body.clear();output=view;
++        return S_OK;
++    }
++    HRESULT get(UINT t,UINT* size,void** ptr){
++        if(!output||!limit(t)||!size||!ptr||(acquired&(1u<<t)))return E_INVALIDARG;
++        try { buffers[t].resize(limit(t)); } catch(const std::bad_alloc&){return E_OUTOFMEMORY;}
++        *size=limit(t);*ptr=buffers[t].data();acquired|=1u<<t;ready&=~(1u<<t);
++        return S_OK;
++    }
++    HRESULT releaseBuffer(UINT t){
++        if(!limit(t)||!(acquired&(1u<<t)))return E_INVALIDARG;
++        acquired&=~(1u<<t);ready|=1u<<t;return S_OK;
++    }
++    HRESULT submit(UINT count,const D3D11_VIDEO_DECODER_BUFFER_DESC* desc){
++        if(!output||!count||!desc||count>4-q.count)return E_INVALIDARG;
++        for(UINT i=0;i<count;i++){
++            auto& d=desc[i];UINT t=d.BufferType;
++            if(!limit(t)||!(ready&(1u<<t))||!d.DataSize||d.DataOffset>limit(t)||
++               d.DataSize>limit(t)-d.DataOffset||d.IVSize||d.pIV||d.PartialEncryption)return E_INVALIDARG;
++            auto src=buffers[t].data()+d.DataOffset;
++            try {body.insert(body.end(),src,src+d.DataSize);} catch(const std::bad_alloc&){return E_OUTOFMEMORY;}
++            q.entries[q.count++]={t,d.DataSize,d.NumMBsInBuffer};ready&=~(1u<<t);
++        }
++        return S_OK;
++    }
++    HRESULT end(D3D11ImmediateContext* ctx,const Rc<DxvkDevice>& device){
++        if(!output)return E_INVALIDARG;
++        auto view=std::move(output);
++        if(acquired||q.count==0)return E_INVALIDARG;
++        ctx->Flush();
++        ctx->SynchronizeCsThread(DxvkCsThread::SynchronizeAll);
++        auto image=GetCommonTexture(view->resource.ptr())->GetImage();
++        device->waitForResource(*image,DxvkAccess::Read);
++        q.image=uint64_t(image->handle());q.layout=uint32_t(image->info().layout);
++        Result r;
++        auto hr=rpc(q,r,&body);
++        if(FAILED(hr))Logger::warn(str::format("VBoxVideo: frame failed hr=",std::hex,hr," image=",q.image," layout=",q.layout));
++        return hr;
++    }
++};
++}
+diff --git a/src/dxvk/dxvk_image.cpp b/src/dxvk/dxvk_image.cpp
+index b0d1f05..9a6442c 100644
+--- a/src/dxvk/dxvk_image.cpp
++++ b/src/dxvk/dxvk_image.cpp
+@@ -153,6 +153,7 @@ namespace dxvk {
+     // Determine whether the image is shareable before creating the resource
+     VkImageCreateInfo imageInfo = getImageCreateInfo(DxvkImageUsageInfo());
+     m_shared = canShareImage(device, imageInfo, m_info.sharing);
++    if (m_info.shared) m_stableAddress = true;
+ 
+     m_globalLayout = (m_info.sharing.mode != DxvkSharedHandleMode::Import)
+       ? m_info.initialLayout : m_info.layout;

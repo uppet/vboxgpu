@@ -204,6 +204,11 @@ void createLogicalDevice(VulkanContext& ctx) {
         eds2Features.pNext = &robust;
         vkGetPhysicalDeviceFeatures2(ctx.physicalDevice, &deviceFeatures2);
     }
+    if (getenv("VBOXGPU_VIDEO") && hasExt(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME))
+        deviceExtensions.push_back(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
+    if (getenv("VBOXGPU_VIDEO") && vk12Features.timelineSemaphore &&
+        hasExt(VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME))
+        deviceExtensions.push_back(VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME);
     if (hasExt(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME))
         deviceExtensions.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
     if (hasExt(VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_EXTENSION_NAME))
